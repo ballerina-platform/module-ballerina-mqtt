@@ -469,77 +469,62 @@ public class MqttEventObserverTest {
         Assert.assertTrue(MqttEventObserver.isFailure(new int[]{0, 0x80}));
         Assert.assertFalse(MqttEventObserver.isFailure(new int[]{0x10}));
         Assert.assertFalse(MqttEventObserver.isFailure(null));
-
-        MqttEventObserver observer = client();
-        MqttMessage refusedMessage = message(1, "a");
-        MqttMessage acceptedMessage = message(1, "b");
-        observer.expectAcknowledgement(refusedMessage);
-        observer.expectAcknowledgement(acceptedMessage);
-        // Acknowledgements arrive in the other order than the publishes
-        observer.acknowledged(acceptedMessage, new int[]{0});
-        observer.acknowledged(refusedMessage, new int[]{0x87});
-        observer.acknowledged(message(1, "not published"), new int[]{0x87});
-
-        Assert.assertTrue(observer.refused(refusedMessage));
-        Assert.assertFalse(observer.refused(acceptedMessage));
-        // Taken once: asking again finds nothing to wait for
-        Assert.assertFalse(observer.refused(refusedMessage));
-
-        MqttMessage qos0 = message(0, "c");
-        observer.expectAcknowledgement(qos0);
-        Assert.assertFalse(observer.refused(qos0), "a QoS 0 publish has no acknowledgement to wait for");
-
-        MqttMessage failed = message(1, "d");
-        observer.expectAcknowledgement(failed);
-        observer.forgetAcknowledgement(failed);
-        Assert.assertFalse(observer.refused(failed));
     }
 
     @Test
-    public void testAcknowledgementArrivingDuringTheWaitIsSeen() throws InterruptedException {
-        MqttEventObserver observer = client();
-        MqttMessage refusedMessage = message(1, "late");
-        observer.expectAcknowledgement(refusedMessage);
-        // As when another publish took this one's queued token: the acknowledgement comes after the wait began
-        Thread acknowledger = Thread.ofVirtual().start(() -> {
-            try {
-                Thread.sleep(200);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            observer.acknowledged(refusedMessage, new int[]{0x87});
-        });
-
-        long start = System.nanoTime();
-        boolean refused = observer.refused(refusedMessage);
-        long waitedMillis = (System.nanoTime() - start) / 1_000_000;
-        acknowledger.join();
-
-        Assert.assertTrue(refused, "an acknowledgement reported during the wait reaches the waiting publish");
-        Assert.assertTrue(waitedMillis < 900, "the publish returns once its acknowledgement arrives: " + waitedMillis);
-        // The entry is gone once the wait is over
-        Assert.assertFalse(observer.refused(refusedMessage));
-    }
-
-    @Test
-    public void testStopOnADisconnectedClientReleasesWhatWasInFlight() {
+    public void testStopFailuresAndReconnect() {
         MqttEventObserver observer = listener();
+        Map<String, String> link = Map.of("type", "listener");
         observer.linkState(true);
-        observer.received(message(1, "x"), "events");
+        MqttDelivery first = observer.received(message(1, "x"), "events");
 
         // A refused close of a connected client keeps observing it
         observer.stopFailed(new MqttException(MqttClientException.REASON_CODE_CLIENT_CONNECTED));
         Assert.assertEquals(observer.inflight(), 1);
-        Assert.assertEquals(gauge(LINKS, Map.of("type", "listener")), 1.0);
+        Assert.assertEquals(gauge(LINKS, link), 1.0);
 
-        // A stop that finds the client already disconnected has nothing left to wait for
+        // Already disconnected, with automatic reconnect possibly pending: released and down, but still observed
         observer.stopFailed(new MqttException(MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED));
         Assert.assertEquals(observer.inflight(), 0);
         Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released")), 1);
-        Assert.assertEquals(gauge(LINKS, Map.of("type", "listener")), 0.0);
-        Assert.assertTrue(MqttEventObserver.isNoConnectionLeft(
-                new MqttException(MqttClientException.REASON_CODE_CLIENT_CLOSED)));
-        Assert.assertFalse(MqttEventObserver.isNoConnectionLeft(new IOException("x")));
+        Assert.assertEquals(gauge(LINKS, link), 0.0);
+        // A late complete of the released delivery is not counted again
+        observer.settled(first, null);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "accepted")), 0);
+
+        // The reconnect brings the link back and new deliveries are tracked
+        observer.linkState(true);
+        Assert.assertEquals(gauge(LINKS, link), 1.0);
+        MqttDelivery second = observer.received(message(1, "y"), "events");
+        Assert.assertTrue(second.isTracked());
+        Assert.assertEquals(observer.inflight(), 1);
+
+        // Already closed: nothing more can happen, so the observer is retired
+        observer.stopFailed(new MqttException(MqttClientException.REASON_CODE_CLIENT_CLOSED));
+        Assert.assertEquals(observer.inflight(), 0);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released")), 2);
+        observer.linkState(true);
+        Assert.assertEquals(gauge(LINKS, link), 0.0);
+
+        MqttEventObserver.of(null).stopFailed(new IOException("ignored when observing nothing"));
+    }
+
+    @Test
+    public void testLostConnectionReleasesDeliveriesPastTheTrackingLimitOnce() {
+        MqttEventObserver observer = listener();
+        List<MqttDelivery> deliveries = new ArrayList<>();
+        for (int i = 0; i <= MqttObservabilityConstants.MAX_TRACKED_MESSAGES; i++) {
+            deliveries.add(observer.received(message(1, "x"), "events"));
+        }
+        MqttDelivery overflow = deliveries.get(deliveries.size() - 1);
+        Assert.assertTrue(overflow.isOverflow());
+
+        observer.stopFailed(new MqttException(MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED));
+        observer.settled(overflow, null);
+
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released")),
+                MqttObservabilityConstants.MAX_TRACKED_MESSAGES + 1);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "accepted")), 0);
     }
 
     @Test

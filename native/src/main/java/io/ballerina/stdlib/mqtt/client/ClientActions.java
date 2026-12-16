@@ -73,7 +73,9 @@ public final class ClientActions {
     public static Object externInit(BObject clientObject, BString serverUri, BString clientId,
                                     BMap<BString, Object> clientConfiguration) {
         try {
-            MqttClient publisher = new MqttClient(serverUri.getValue(), clientId.getValue(), new MemoryPersistence());
+            // Publishes as MqttClient does, but returns each publish's token, so its acknowledgement can be read
+            MqttClient publisher = new TokenReturningMqttClient(serverUri.getValue(), clientId.getValue(),
+                    new MemoryPersistence());
             MqttConnectionOptions options = MqttUtils.getMqttConnectOptions(clientConfiguration);
             setWillMessage(clientConfiguration, options);
             MqttEventObserver.attachToClient(clientObject, serverUri, clientConfiguration);
@@ -131,27 +133,29 @@ public final class ClientActions {
         MqttEventObserver observer = MqttEventObserver.of(clientObject);
         ObserverContext observerContext = MqttTracingUtil.startCall(env, observer, topic.getValue());
         MqttTracingUtil.tracePublish(observerContext, mqttMessage);
-        observer.expectAcknowledgement(mqttMessage);
         return env.yieldAndRun(() -> {
             try {
-                publisher.publish(topic.getValue(), mqttMessage);
+                // A refusal in the broker's acknowledgement (a reason code of 0x80 or more) is a failed publish,
+                // though the call itself succeeds. It is read from this publish's own token, not from the shared
+                // token queue below, which publishes running at the same time share.
+                boolean refused = false;
+                if (publisher instanceof TokenReturningMqttClient tokenReturningClient) {
+                    IMqttToken token = tokenReturningClient.publishAndReturnToken(topic.getValue(), mqttMessage);
+                    refused = MqttEventObserver.isFailure(token.getReasonCodes());
+                } else {
+                    publisher.publish(topic.getValue(), mqttMessage);
+                }
                 LinkedBlockingQueue deliveryTokenQueue = (LinkedBlockingQueue) clientObject
                         .getNativeData(DELIVERY_TOKEN_QUEUE);
                 Object deliveryToken = deliveryTokenQueue.take();
-                // A refusal in the broker's acknowledgement of this message is a failed publish, though the call
-                // itself succeeds. It is looked up by the message, not taken from the shared token queue, which
-                // publishes running at the same time share.
-                boolean refused = observer.refused(mqttMessage);
                 observer.published(topic.getValue(), !refused, mqttMessage.getPayload().length);
                 observer.linkState(true);
                 return deliveryToken;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                observer.forgetAcknowledgement(mqttMessage);
                 observer.published(topic.getValue(), false, 0);
                 return MqttUtils.createMqttError(e);
             } catch (MqttException e) {
-                observer.forgetAcknowledgement(mqttMessage);
                 observer.published(topic.getValue(), false, 0);
                 observer.failed(e);
                 return MqttUtils.createMqttError(e);

@@ -34,19 +34,15 @@ import org.eclipse.paho.mqttv5.common.MqttMessage;
 import org.eclipse.paho.mqttv5.common.packet.MqttReturnCode;
 
 import java.io.IOException;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -64,8 +60,6 @@ public final class MqttEventObserver {
     private static final String NATIVE_DATA_KEY = "MqttEventObserver";
     // Native data of a queued client message: the subscription its buffered count is in
     private static final String NATIVE_BUFFERED_KEY = "MqttBufferedSubscription";
-    // How long a publish waits for the MQTT client to report its acknowledgement after the publish call returned
-    private static final Duration ACKNOWLEDGEMENT_WAIT = Duration.ofSeconds(1);
     private static final MqttEventObserver DISABLED = new MqttEventObserver(false,
             MqttObservabilityConstants.TYPE_CLIENT, null);
 
@@ -82,10 +76,6 @@ public final class MqttEventObserver {
     // filter is taken out only when the broker did not grant it and no subscribe in progress names it.
     private final Set<Subscription> grantedSubscriptions = new HashSet<>();
     private final Map<Subscription, Integer> pendingSubscriptions = new HashMap<>();
-    // Publishes waiting for their acknowledgement, by the identity of the message sent: the MQTT client reports each
-    // acknowledgement with the message object that was published
-    private final Map<MqttMessage, CompletableFuture<Boolean>> awaitingAcknowledgement =
-            Collections.synchronizedMap(new IdentityHashMap<>());
     private LinkState linkState = LinkState.NEW;
 
     // Messages a listener handed to the application and that are not settled yet
@@ -267,75 +257,6 @@ public final class MqttEventObserver {
     }
 
     /**
-     * Records that a publish of this message is about to be sent, so its acknowledgement can be told apart from
-     * those of other publishes running on the same client at the same time.
-     */
-    public void expectAcknowledgement(MqttMessage message) {
-        // A QoS 0 publish has no acknowledgement that could refuse it
-        if (!enabled || message == null || message.getQos() == 0) {
-            return;
-        }
-        try {
-            awaitingAcknowledgement.put(message, new CompletableFuture<>());
-        } catch (Throwable t) {
-            LOGGER.log(Level.FINE, "Failed to wait for the acknowledgement of an MQTT publish", t);
-        }
-    }
-
-    /**
-     * Stops waiting for the acknowledgement of a publish that failed.
-     */
-    public void forgetAcknowledgement(MqttMessage message) {
-        if (enabled && message != null) {
-            awaitingAcknowledgement.remove(message);
-        }
-    }
-
-    /**
-     * Records the broker's acknowledgement of a published message, as the MQTT client reports it with the message
-     * it delivered.
-     */
-    public void acknowledged(MqttMessage message, int[] reasonCodes) {
-        if (!enabled || message == null) {
-            return;
-        }
-        try {
-            CompletableFuture<Boolean> acknowledgement = awaitingAcknowledgement.get(message);
-            if (acknowledgement != null) {
-                acknowledgement.complete(isFailure(reasonCodes));
-            }
-        } catch (Throwable t) {
-            LOGGER.log(Level.FINE, "Failed to record the acknowledgement of an MQTT publish", t);
-        }
-    }
-
-    /**
-     * Returns whether the broker refused this message's publish (a PUBACK or PUBREC reason code of 0x80 or more),
-     * which the MQTT client reports without an error. The client reports the acknowledgement just after the publish
-     * call returns, so this waits briefly for it; without one, the publish counts as accepted.
-     */
-    public boolean refused(MqttMessage message) {
-        if (!enabled || message == null) {
-            return false;
-        }
-        // Stays registered while waiting, so an acknowledgement reported during the wait still reaches it
-        CompletableFuture<Boolean> acknowledgement = awaitingAcknowledgement.get(message);
-        try {
-            return acknowledgement != null
-                    && acknowledgement.get(ACKNOWLEDGEMENT_WAIT.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
-        } catch (Throwable t) {
-            return false;
-        } finally {
-            if (acknowledgement != null) {
-                awaitingAcknowledgement.remove(message, acknowledgement);
-            }
-        }
-    }
-
-    /**
      * Returns whether MQTT 5 reason codes report a failure: any code of 0x80 (128) or more.
      */
     public static boolean isFailure(int[] reasonCodes) {
@@ -509,11 +430,17 @@ public final class MqttEventObserver {
     private boolean untrack(MqttDelivery delivery) {
         if (delivery.isOverflow()) {
             synchronized (trackingLock) {
-                if (closed) {
+                // Nothing to take out when a stop or a lost connection already released it
+                Subscription subscription = subscriptionOf(delivery);
+                Long count = overflowUnsettled.get(subscription);
+                if (closed || count == null) {
                     return false;
                 }
-                overflowUnsettled.computeIfPresent(subscriptionOf(delivery), (key, count) -> count > 1 ? count - 1
-                        : null);
+                if (count > 1) {
+                    overflowUnsettled.put(subscription, count - 1);
+                } else {
+                    overflowUnsettled.remove(subscription);
+                }
             }
         } else if (delivery.isTracked() && unsettled.remove(delivery)) {
             reportInflight(delivery, -1);
@@ -598,39 +525,17 @@ public final class MqttEventObserver {
             return;
         }
         try {
-            List<MqttDelivery> removed = new ArrayList<>();
-            List<MqttDelivery> released = new ArrayList<>();
+            Unsettled unsettledNow;
             Map<Subscription, Long> discarded = new HashMap<>();
-            Map<Subscription, Long> overflowReleased;
             synchronized (trackingLock) {
                 if (closed) {
                     return;
                 }
                 closed = true;
-                overflowReleased = new HashMap<>(overflowUnsettled);
-                overflowUnsettled.clear();
-                for (MqttDelivery delivery : unsettled) {
-                    // Whoever removes a delivery owns its in-flight decrement. A settlement that finished it but has
-                    // not removed it yet counts its own outcome, and then finds nothing to remove.
-                    if (unsettled.remove(delivery)) {
-                        removed.add(delivery);
-                        if (delivery.finish()) {
-                            released.add(delivery);
-                        }
-                    }
-                }
+                unsettledNow = takeUnsettled();
                 buffered.forEach((subscription, count) -> discarded.put(subscription, count.getAndSet(0)));
             }
-            for (MqttDelivery delivery : released) {
-                reportSettled(delivery, MqttObservabilityConstants.OUTCOME_RELEASED, NONE);
-            }
-            for (MqttDelivery delivery : removed) {
-                reportInflight(delivery, -1);
-            }
-            overflowReleased.forEach((subscription, count) -> MqttMetricsUtil.reportEventStage(
-                    eventContext(subscription.filter(), subscription.group()),
-                    MqttObservabilityConstants.STAGE_SETTLED, MqttObservabilityConstants.OUTCOME_RELEASED, NONE,
-                    handlerName(), count));
+            reportReleased(unsettledNow);
             discarded.forEach((subscription, count) -> {
                 if (count > 0) {
                     reportBuffered(subscription, -count);
@@ -640,6 +545,67 @@ public final class MqttEventObserver {
         } catch (Throwable t) {
             LOGGER.log(Level.FINE, "Failed to record an MQTT close", t);
         }
+    }
+
+    /**
+     * Records the connection being gone without the client being closed (a stop that found it already
+     * disconnected, while automatic reconnect may still bring it back). The messages handed out on that connection
+     * can no longer be acknowledged, so they are released; the observer keeps observing, so a reconnect brings the
+     * link back up and new deliveries are tracked.
+     */
+    private void connectionGone() {
+        try {
+            Unsettled unsettledNow;
+            synchronized (trackingLock) {
+                unsettledNow = takeUnsettled();
+            }
+            reportReleased(unsettledNow);
+            linkState(false);
+        } catch (Throwable t) {
+            LOGGER.log(Level.FINE, "Failed to record a lost MQTT connection", t);
+        }
+    }
+
+    // Called with trackingLock held. Whoever removes a delivery owns its in-flight decrement: a settlement that
+    // finished it but has not removed it yet counts its own outcome, and then finds nothing to remove.
+    private Unsettled takeUnsettled() {
+        List<MqttDelivery> removed = new ArrayList<>();
+        List<MqttDelivery> released = new ArrayList<>();
+        for (MqttDelivery delivery : unsettled) {
+            if (unsettled.remove(delivery)) {
+                removed.add(delivery);
+                if (delivery.finish()) {
+                    released.add(delivery);
+                }
+            }
+        }
+        Map<Subscription, Long> overflow = new HashMap<>(overflowUnsettled);
+        overflowUnsettled.clear();
+        return new Unsettled(removed, released, overflow);
+    }
+
+    private void reportReleased(Unsettled unsettledNow) {
+        for (MqttDelivery delivery : unsettledNow.released()) {
+            reportSettled(delivery, MqttObservabilityConstants.OUTCOME_RELEASED, NONE);
+        }
+        for (MqttDelivery delivery : unsettledNow.removed()) {
+            reportInflight(delivery, -1);
+        }
+        unsettledNow.overflow().forEach((subscription, count) -> MqttMetricsUtil.reportEventStage(
+                eventContext(subscription.filter(), subscription.group()),
+                MqttObservabilityConstants.STAGE_SETTLED, MqttObservabilityConstants.OUTCOME_RELEASED, NONE,
+                handlerName(), count));
+    }
+
+    /**
+     * Deliveries taken out of the unsettled bookkeeping.
+     *
+     * @param removed  tracked deliveries removed, each owing an in-flight decrement
+     * @param released those of them whose fate this removal decided, to count released
+     * @param overflow counts of unsettled deliveries past the tracking limit, per subscription
+     */
+    private record Unsettled(List<MqttDelivery> removed, List<MqttDelivery> released,
+                             Map<Subscription, Long> overflow) {
     }
 
     int inflight() {
@@ -686,25 +652,27 @@ public final class MqttEventObserver {
     }
 
     /**
-     * Records a stop, detach or close that failed. When the error says no connection is left (the client was already
-     * disconnected or closed), nothing more can happen to the unsettled messages, so the observer is closed as if
-     * the stop had succeeded; otherwise the connection may still be usable and it keeps observing it.
+     * Records a stop, detach or close that failed:
+     * <ul>
+     *     <li>the client is already closed: nothing more can happen, so the observer is closed as if the stop had
+     *     succeeded;</li>
+     *     <li>the client is already disconnected: the unsettled messages are released and the link is down, but the
+     *     observer keeps observing, as automatic reconnect can still bring the connection back;</li>
+     *     <li>otherwise the connection may still be usable, and only a connection error takes the link down.</li>
+     * </ul>
      */
     public void stopFailed(Throwable error) {
-        if (isNoConnectionLeft(error)) {
+        if (!enabled) {
+            return;
+        }
+        int reasonCode = error instanceof MqttException mqttException ? mqttException.getReasonCode() : -1;
+        if (reasonCode == MqttClientException.REASON_CODE_CLIENT_CLOSED) {
             closed();
+        } else if (reasonCode == MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED) {
+            connectionGone();
         } else {
             failed(error);
         }
-    }
-
-    static boolean isNoConnectionLeft(Throwable error) {
-        if (error instanceof MqttException mqttException) {
-            int reasonCode = mqttException.getReasonCode();
-            return reasonCode == MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED
-                    || reasonCode == MqttClientException.REASON_CODE_CLIENT_CLOSED;
-        }
-        return false;
     }
 
     /**
