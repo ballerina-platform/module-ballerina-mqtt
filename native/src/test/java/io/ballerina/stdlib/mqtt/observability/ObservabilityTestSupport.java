@@ -40,6 +40,7 @@ import io.opentelemetry.api.trace.TraceFlags;
 import io.opentelemetry.api.trace.TraceState;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
+import io.opentelemetry.context.Context;
 import io.opentelemetry.context.propagation.ContextPropagators;
 
 import java.lang.reflect.InvocationHandler;
@@ -50,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.ToDoubleFunction;
 
 /**
@@ -233,20 +235,25 @@ public final class ObservabilityTestSupport {
                 return defaultValue(tracerMethod.getReturnType());
             }
             String spanName = (String) tracerArgs[0];
+            AtomicReference<SpanContext> parent = new AtomicReference<>(SpanContext.getInvalid());
             return stub(io.opentelemetry.api.trace.SpanBuilder.class, (builder, method, args) -> {
                 if ("startSpan".equals(method.getName())) {
-                    return startSpan(spanName);
+                    return startSpan(spanName, parent.get());
+                }
+                if ("setParent".equals(method.getName()) && args[0] instanceof Context context) {
+                    parent.set(Span.fromContext(context).getSpanContext());
                 }
                 return method.getReturnType().isInstance(builder) ? builder : defaultValue(method.getReturnType());
             });
         });
     }
 
-    private static synchronized Span startSpan(String name) {
-        String traceId = String.format("%032x", SPAN_IDS.get());
+    // A child continues its parent's trace, as an SDK tracer does
+    private static synchronized Span startSpan(String name, SpanContext parent) {
+        String traceId = parent.isValid() ? parent.getTraceId() : String.format("%032x", SPAN_IDS.get());
         String spanId = String.format("%016x", SPAN_IDS.getAndIncrement());
         RecordedSpan recorded = new RecordedSpan(name, SpanContext.create(traceId, spanId, TraceFlags.getSampled(),
-                TraceState.getDefault()));
+                TraceState.getDefault()), parent.isValid() ? parent.getSpanId() : null);
         SPANS.add(recorded);
         return stub(Span.class, (span, method, args) -> switch (method.getName()) {
             case "getSpanContext" -> recorded.context;
@@ -282,14 +289,17 @@ public final class ObservabilityTestSupport {
 
         final String name;
         final SpanContext context;
+        // The span id of the parent, or null for a root span
+        final String parentSpanId;
         final Map<String, String> attributes = new ConcurrentHashMap<>();
         final List<SpanContext> links = new ArrayList<>();
         final List<Map<String, String>> linkAttributes = new ArrayList<>();
         volatile boolean ended;
 
-        RecordedSpan(String name, SpanContext context) {
+        RecordedSpan(String name, SpanContext context, String parentSpanId) {
             this.name = name;
             this.context = context;
+            this.parentSpanId = parentSpanId;
         }
 
         String traceparent() {

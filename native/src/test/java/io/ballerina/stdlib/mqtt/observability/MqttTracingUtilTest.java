@@ -26,6 +26,7 @@ import io.ballerina.runtime.observability.ObservabilityConstants;
 import io.ballerina.runtime.observability.ObserverContext;
 import io.ballerina.runtime.observability.metrics.Tag;
 import io.ballerina.runtime.observability.tracer.BSpan;
+import io.ballerina.runtime.observability.tracer.TracingUtils;
 import io.ballerina.stdlib.mqtt.observability.ObservabilityTestSupport.RecordedSpan;
 import org.eclipse.paho.mqttv5.common.MqttMessage;
 import org.eclipse.paho.mqttv5.common.packet.MqttProperties;
@@ -165,6 +166,33 @@ public class MqttTracingUtilTest {
         Assert.assertEquals(span.attributes.get("server.address"), "localhost");
         Assert.assertEquals(span.attributes.get("handler.name"), "onMessage");
         context.setSpan(null);
+    }
+
+    @Test
+    public void testRuntimeStartsTheHandlerSpanAsThePublishersChild() {
+        // The publisher: a publish span whose context goes into the message
+        ObserverContext publish = observedCall("ballerina/mqtt/Client:publish");
+        RecordedSpan publishSpan = lastSpan();
+        MqttMessage message = message(1, "hello");
+        MqttTracingUtil.tracePublish(publish, message);
+
+        // The listener: the runtime starts the handler span from the context the connector hands it
+        ObserverContext handler = MqttTracingUtil.createHandlerContext(observer(), message, "t", "onMessage");
+        handler.setServiceName("svc");
+        handler.setOperationName("svc:onMessage");
+        TracingUtils.startObservation(handler, false);
+
+        RecordedSpan handlerSpan = lastSpan();
+        Assert.assertEquals(handlerSpan.context.getTraceId(), publishSpan.context.getTraceId());
+        Assert.assertEquals(handlerSpan.parentSpanId, publishSpan.context.getSpanId());
+        Assert.assertEquals(handlerSpan.attributes.get("handler.name"), "onMessage");
+
+        // A message without a trace context starts a new trace
+        ObserverContext orphan = MqttTracingUtil.createHandlerContext(observer(), message(1, "x"), "t", "onMessage");
+        orphan.setServiceName("svc");
+        orphan.setOperationName("svc:onMessage");
+        TracingUtils.startObservation(orphan, false);
+        Assert.assertNull(lastSpan().parentSpanId);
     }
 
     @Test

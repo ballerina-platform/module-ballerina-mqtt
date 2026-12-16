@@ -137,12 +137,14 @@ public class MqttListenerCallbackImpl implements MqttCallback {
             outcome = ServiceDispatcher.callMethod(runtime, service, MqttConstants.ONMESSAGE, handlerContext,
                     bMqttMessage);
         }
-        // Without manual acknowledgements, the MQTT client acknowledges the message when this callback returns,
-        // whatever the handler did
+        handleOutcome(outcome);
+        // Without manual acknowledgements, the MQTT client acknowledges the message when this callback returns
+        // normally, even after the handler returned an error or panicked. Counted after handleOutcome, which throws
+        // only what makes the callback fail, in which case there is no acknowledgement and the message stays in
+        // flight until the listener stops.
         if (!manualAcks) {
             observer.autoSettled(delivery, MqttObservabilityConstants.NONE);
         }
-        handleOutcome(outcome);
     }
 
     private void invokeOnError(BError bError) {

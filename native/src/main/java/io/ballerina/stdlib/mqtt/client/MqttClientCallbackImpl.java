@@ -64,14 +64,22 @@ public class MqttClientCallbackImpl implements MqttCallback {
         BMap<BString, Object> bMqttMessage = getBMqttMessage(message, topic);
         MqttTracingUtil.rememberMessage(bMqttMessage, message, topic);
         // Counted before it is queued, so a stream that takes it at once never finds the buffered count at zero
-        observer.clientReceived(message, topic);
+        observer.clientReceived(message, topic, bMqttMessage);
         observer.linkState(true);
-        blockingQueue.put(bMqttMessage);
+        try {
+            blockingQueue.put(bMqttMessage);
+        } catch (InterruptedException e) {
+            observer.unbuffered(bMqttMessage);
+            throw e;
+        }
     }
 
     @Override
     public void deliveryComplete(IMqttToken token) {
         BMap<BString, Object> bMqttToken = getMqttDeliveryToken(token);
+        // The broker can refuse a QoS 1 or 2 publish with a reason code in its PUBACK or PUBREC, which the MQTT client
+        // reports here without an error; kept on the token for the publish to count
+        MqttEventObserver.recordAcknowledgement(bMqttToken, token.getReasonCodes());
         try {
             deliveryTokenQueue.put(bMqttToken);
         } catch (InterruptedException exception) {

@@ -34,6 +34,7 @@ import io.ballerina.stdlib.mqtt.observability.MqttEventObserver;
 import io.ballerina.stdlib.mqtt.observability.MqttTracingUtil;
 import io.ballerina.stdlib.mqtt.utils.MqttConstants;
 import io.ballerina.stdlib.mqtt.utils.MqttUtils;
+import org.eclipse.paho.mqttv5.client.IMqttToken;
 import org.eclipse.paho.mqttv5.client.MqttClient;
 import org.eclipse.paho.mqttv5.client.MqttConnectionOptions;
 import org.eclipse.paho.mqttv5.client.persist.MemoryPersistence;
@@ -108,13 +109,16 @@ public final class ClientActions {
                     .getValue(), topicSubscription.getIntValue(MqttConstants.BQOS).intValue());
         }
         MqttEventObserver observer = MqttEventObserver.of(clientObject);
-        // Recorded before subscribing, so the first messages are counted against their topic filter
-        observer.subscribed(subscriptions);
+        // Recorded before subscribing, so the first messages are counted against their topic filter, then
+        // reconciled with what the broker accepted
+        Object added = observer.subscribed(subscriptions);
         MqttTracingUtil.startCall(env, observer, null);
         try {
-            publisher.subscribe(mqttSubscriptions);
+            IMqttToken token = publisher.subscribe(mqttSubscriptions);
+            observer.subscribeAcknowledged(subscriptions, token == null ? null : token.getReasonCodes(), added);
             observer.linkState(true);
         } catch (MqttException e) {
+            observer.subscribeFailed(added);
             observer.failed(e);
             return MqttUtils.createMqttError(e);
         }
@@ -133,7 +137,9 @@ public final class ClientActions {
                 LinkedBlockingQueue deliveryTokenQueue = (LinkedBlockingQueue) clientObject
                         .getNativeData(DELIVERY_TOKEN_QUEUE);
                 Object deliveryToken = deliveryTokenQueue.take();
-                observer.published(topic.getValue(), true, mqttMessage.getPayload().length);
+                // A refusal in the broker's acknowledgement is a failed publish, though the call itself succeeds
+                boolean refused = MqttEventObserver.isRefused(deliveryToken);
+                observer.published(topic.getValue(), !refused, mqttMessage.getPayload().length);
                 observer.linkState(true);
                 return deliveryToken;
             } catch (InterruptedException e) {
@@ -174,10 +180,10 @@ public final class ClientActions {
         try {
             publisher.close();
         } catch (MqttException e) {
+            // Close refuses a client that is still connected, which keeps working, so the observer keeps observing it
             return MqttUtils.createMqttError(e);
-        } finally {
-            observer.closed();
         }
+        observer.closed();
         return null;
     }
 
@@ -222,9 +228,8 @@ public final class ClientActions {
         return env.yieldAndRun(() -> {
             try {
                 BMap message = (BMap) messageQueue.take();
-                String topic = topicOf(message);
-                observer.unbuffered(topic);
-                MqttTracingUtil.traceClientReceive(caller, observer, message, topic);
+                observer.unbuffered(message);
+                MqttTracingUtil.traceClientReceive(caller, observer, message, topicOf(message));
                 return message;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -239,7 +244,7 @@ public final class ClientActions {
         List<Object> discarded = new ArrayList<>();
         messageQueue.drainTo(discarded);
         MqttEventObserver observer = MqttEventObserver.of(streamIterator);
-        discarded.forEach(message -> observer.unbuffered(topicOf(message)));
+        discarded.forEach(observer::unbuffered);
         executor.shutdown();
         streamIterator.addNativeData(RESPONSE_QUEUE, null);
     }

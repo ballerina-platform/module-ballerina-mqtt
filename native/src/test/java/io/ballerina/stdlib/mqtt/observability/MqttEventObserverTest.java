@@ -148,8 +148,9 @@ public class MqttEventObserverTest {
         observer.autoSettled(delivery, MqttObservabilityConstants.NONE);
         observer.skipped(delivery, MqttObservabilityConstants.REASON_NO_HANDLER_MATCHED);
         observer.published("topic", true, 10);
-        observer.clientReceived(message(1, "payload"), "topic");
-        observer.unbuffered("topic");
+        observer.clientReceived(message(1, "payload"), "topic", record("topic"));
+        observer.unbuffered(record("topic"));
+        observer.subscribeFailed(observer.subscribed(subscriptions("topic")));
         observer.subscribed(subscriptions("topic"));
         observer.linkState(true);
         observer.failed(new IOException("down"));
@@ -327,8 +328,9 @@ public class MqttEventObserverTest {
         MqttEventObserver observer = client();
         observer.subscribed(subscriptions("replies/#"));
 
-        observer.clientReceived(message(1, "abc"), "replies/1");
-        observer.clientReceived(message(1, "def"), "replies/2");
+        BMap<BString, Object> first = record("replies/1");
+        observer.clientReceived(message(1, "abc"), "replies/1", first);
+        observer.clientReceived(message(1, "def"), "replies/2", record("replies/2"));
 
         Map<String, String> destination = Map.of("destination.template", "replies/#", "type", "client");
         Assert.assertEquals(counter(EVENTS, with(destination, "event.stage", "received", "handler.name", "none")), 2);
@@ -337,13 +339,13 @@ public class MqttEventObserverTest {
         Assert.assertEquals(counter(BYTES, with(destination, "direction", "inbound")), 6);
         Assert.assertEquals(gauge(INPROGRESS, with(destination, "inprogress.kind", "buffered")), 2.0);
 
-        observer.unbuffered("replies/1");
+        observer.unbuffered(first);
         Assert.assertEquals(observer.buffered(), 1);
         Assert.assertEquals(gauge(INPROGRESS, with(destination, "inprogress.kind", "buffered")), 1.0);
 
         observer.closed();
-        observer.unbuffered("replies/2");
-        observer.clientReceived(message(1, "ghi"), "replies/3");
+        observer.unbuffered(record("replies/2"));
+        observer.clientReceived(message(1, "ghi"), "replies/3", record("replies/3"));
         Assert.assertEquals(observer.buffered(), 0);
         Assert.assertEquals(gauge(INPROGRESS, with(destination, "inprogress.kind", "buffered")), 0.0);
     }
@@ -351,12 +353,132 @@ public class MqttEventObserverTest {
     @Test
     public void testUnbufferedNeverGoesBelowZero() {
         MqttEventObserver observer = client();
-        observer.unbuffered("never-received");
-        observer.clientReceived(message(1, "x"), "a");
-        observer.unbuffered("a");
-        observer.unbuffered("a");
+        observer.unbuffered(record("never-received"));
+        observer.unbuffered("not a record");
+        BMap<BString, Object> queued = record("a");
+        observer.clientReceived(message(1, "x"), "a", queued);
+        observer.unbuffered(queued);
+        observer.unbuffered(queued);
         Assert.assertEquals(observer.buffered(), 0);
         Assert.assertEquals(gauge(INPROGRESS, Map.of("inprogress.kind", "buffered")), 0.0);
+    }
+
+    @Test
+    public void testQueuedMessageLeavesTheSeriesItWasCountedIn() {
+        MqttEventObserver observer = client();
+        observer.subscribed(subscriptions("a/1"));
+        BMap<BString, Object> queued = record("a/1");
+        observer.clientReceived(message(1, "x"), "a/1", queued);
+        // A later subscribe that sorts first now matches the topic
+        observer.subscribed(subscriptions("a/+"));
+        Assert.assertEquals(observer.destinationOf("a/1"), "a/+");
+
+        observer.unbuffered(queued);
+
+        Assert.assertEquals(gauge(INPROGRESS, Map.of("inprogress.kind", "buffered", "destination.template", "a/1")),
+                0.0);
+        Assert.assertEquals(observer.buffered(), 0);
+    }
+
+    @Test
+    public void testTopicMatchingFollowsTheBroker() {
+        MqttEventObserver.Subscription levels = new MqttEventObserver.Subscription("sensors/+/room", "none");
+        Assert.assertTrue(levels.matches("sensors/a/room"));
+        Assert.assertTrue(levels.matches("sensors//room"), "+ matches an empty level");
+        Assert.assertFalse(levels.matches("sensors/a/b/room"));
+        Assert.assertFalse(levels.matches("sensors/room"));
+        MqttEventObserver.Subscription multi = new MqttEventObserver.Subscription("sensors/#", "none");
+        Assert.assertTrue(multi.matches("sensors"), "# matches the parent level");
+        Assert.assertTrue(multi.matches("sensors/a/b"));
+        Assert.assertFalse(multi.matches("other/a"));
+        Assert.assertTrue(new MqttEventObserver.Subscription("+/x", "none").matches("/x"));
+        Assert.assertFalse(new MqttEventObserver.Subscription("#", "none").matches("$SYS/broker"));
+        Assert.assertFalse(new MqttEventObserver.Subscription("+/broker", "none").matches("$SYS/broker"));
+        Assert.assertTrue(new MqttEventObserver.Subscription("$SYS/#", "none").matches("$SYS/broker"));
+        Assert.assertFalse(levels.matches(null));
+    }
+
+    @Test
+    public void testRefusedAndFailedSubscriptionsAreTakenOut() {
+        MqttEventObserver observer = listener();
+        observer.subscribed(subscriptions("kept/#"));
+        BArray sent = subscriptions("sensors/#", "sensors/+/temp", "kept/#");
+        Object added = observer.subscribed(sent);
+        Assert.assertEquals(observer.destinationOf("sensors/a/temp"), "sensors/#");
+
+        // The broker refuses sensors/# (0x87) and kept/# (0x80), grants sensors/+/temp
+        observer.subscribeAcknowledged(sent, new int[]{0x87, 1, 0x80}, added);
+
+        Assert.assertEquals(observer.destinationOf("sensors/a/temp"), "sensors/+/temp");
+        Assert.assertEquals(observer.destinationOf("sensors/a/other"), "sensors/a/other");
+        // kept/# was subscribed before, so this refusal does not take it out
+        Assert.assertEquals(observer.destinationOf("kept/1"), "kept/#");
+
+        BArray failedSent = subscriptions("failed/+", "kept/#");
+        Object failedAdded = observer.subscribed(failedSent);
+        observer.subscribeFailed(failedAdded);
+        Assert.assertEquals(observer.destinationOf("failed/1"), "failed/1");
+        Assert.assertEquals(observer.destinationOf("kept/1"), "kept/#");
+
+        // Reason codes that do not line up with the filters change nothing
+        Object mismatched = observer.subscribed(subscriptions("x/#"));
+        observer.subscribeAcknowledged(subscriptions("x/#"), new int[]{0x80, 0x80}, mismatched);
+        observer.subscribeAcknowledged(subscriptions("x/#"), null, mismatched);
+        observer.subscribeFailed("not a list");
+        Assert.assertEquals(observer.destinationOf("x/1"), "x/#");
+    }
+
+    @Test
+    public void testRefusedPublishAcknowledgement() {
+        Assert.assertTrue(MqttEventObserver.isFailure(new int[]{0x87}));
+        Assert.assertTrue(MqttEventObserver.isFailure(new int[]{0, 0x80}));
+        Assert.assertFalse(MqttEventObserver.isFailure(new int[]{0x10}));
+        Assert.assertFalse(MqttEventObserver.isFailure(null));
+
+        BMap<BString, Object> refused = ValueCreator.createMapValue();
+        MqttEventObserver.recordAcknowledgement(refused, new int[]{0x87});
+        BMap<BString, Object> accepted = ValueCreator.createMapValue();
+        MqttEventObserver.recordAcknowledgement(accepted, new int[]{0});
+        MqttEventObserver.recordAcknowledgement(null, new int[]{0x87});
+        Assert.assertTrue(MqttEventObserver.isRefused(refused));
+        Assert.assertFalse(MqttEventObserver.isRefused(accepted));
+        Assert.assertFalse(MqttEventObserver.isRefused("not a record"));
+    }
+
+    @Test
+    public void testSettlementRacingTheStopLeavesNothingInFlight() {
+        MqttEventObserver observer = listener();
+        MqttDelivery delivery = observer.received(message(1, "x"), "events");
+        // A settlement has finished the delivery but not yet taken it out when the listener stops
+        Assert.assertTrue(delivery.finish());
+
+        observer.closed();
+
+        Assert.assertEquals(gauge(INPROGRESS, Map.of("inprogress.kind", "inflight")), 0.0);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released")), 0);
+        Assert.assertEquals(observer.inflight(), 0);
+    }
+
+    @Test
+    public void testTracingAloneAttachesTheObserver() {
+        ObservabilityTestSupport.disableMetrics();
+        MqttTracingUtil.setTracingEnabledCheck(() -> true);
+        try {
+            BObject listener = ObservabilityTestSupport.nativeDataObject();
+            MqttEventObserver.attachToListener(listener, StringUtils.fromString("tcp://broker:1883"), null);
+            MqttEventObserver observer = MqttEventObserver.of(listener);
+            Assert.assertTrue(observer.isEnabled());
+            Assert.assertEquals(observer.getType(), MqttObservabilityConstants.TYPE_LISTENER);
+            Assert.assertEquals(observer.getServerAddress(), "broker");
+        } finally {
+            MqttTracingUtil.setTracingEnabledCheck(io.ballerina.runtime.observability.ObserveUtils::isTracingEnabled);
+        }
+    }
+
+    private static BMap<BString, Object> record(String topic) {
+        BMap<BString, Object> record = ValueCreator.createMapValue();
+        record.put(MqttConstants.TOPIC, StringUtils.fromString(topic));
+        return record;
     }
 
     @Test

@@ -32,7 +32,6 @@ import org.eclipse.paho.mqttv5.client.MqttClientException;
 import org.eclipse.paho.mqttv5.common.MqttException;
 import org.eclipse.paho.mqttv5.common.MqttMessage;
 import org.eclipse.paho.mqttv5.common.packet.MqttReturnCode;
-import org.eclipse.paho.mqttv5.common.util.MqttTopicValidator;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -58,6 +57,10 @@ public final class MqttEventObserver {
 
     private static final Logger LOGGER = Logger.getLogger(MqttEventObserver.class.getName());
     private static final String NATIVE_DATA_KEY = "MqttEventObserver";
+    // Native data of a queued client message: the subscription its buffered count is in
+    private static final String NATIVE_BUFFERED_KEY = "MqttBufferedSubscription";
+    // Native data of a delivery token record: the broker refused the publish
+    private static final String NATIVE_REFUSED_KEY = "MqttPublishRefused";
     private static final MqttEventObserver DISABLED = new MqttEventObserver(false,
             MqttObservabilityConstants.TYPE_CLIENT, null);
 
@@ -75,7 +78,7 @@ public final class MqttEventObserver {
     // Messages a listener handed to the application and that are not settled yet
     private final Set<MqttDelivery> unsettled = ConcurrentHashMap.newKeySet();
     // Messages a client received and holds in its queue until the application takes them, per destination
-    private final Map<String, AtomicLong> buffered = new ConcurrentHashMap<>();
+    private final Map<Subscription, AtomicLong> buffered = new ConcurrentHashMap<>();
     private final Object trackingLock = new Object();
     // Guarded by trackingLock, so a message arriving while the client or listener closes is either drained or not
     // tracked
@@ -109,7 +112,9 @@ public final class MqttEventObserver {
     private static void attach(BObject object, String type, BString serverUri,
                                BMap<BString, Object> configuration) {
         try {
-            if (object == null || !MqttMetricsUtil.isMetricsEnabled()) {
+            // Tracing alone needs the observer too, for the identity and the topic filters it puts on spans; every
+            // metric it reports is a no-op while metrics are off
+            if (object == null || (!MqttMetricsUtil.isMetricsEnabled() && !MqttTracingUtil.isTracingEnabled())) {
                 return;
             }
             MqttEventObserver observer = new MqttEventObserver(true, type,
@@ -140,31 +145,134 @@ public final class MqttEventObserver {
 
     /**
      * Records the topic filters of a subscribe, so received messages are counted against the filter that matched
-     * them rather than against the topic, which can have unbounded cardinality.
+     * them rather than against the topic, which can have unbounded cardinality. Call it before subscribing, so the
+     * first messages (retained ones arrive at once) are matched, and then {@link #subscribeAcknowledged} or
+     * {@link #subscribeFailed} with what it returns.
+     *
+     * @return the filters this call added, which are taken out again if the broker refuses them
      */
-    public void subscribed(BArray bSubscriptions) {
+    public Object subscribed(BArray bSubscriptions) {
+        List<Subscription> added = new ArrayList<>();
         if (!enabled || bSubscriptions == null) {
-            return;
+            return added;
         }
         try {
-            List<Subscription> all = new ArrayList<>(subscriptions);
-            for (int i = 0; i < bSubscriptions.size(); i++) {
-                Object value = bSubscriptions.get(i);
-                if (value instanceof BMap<?, ?> subscription) {
-                    Object topic = subscription.get(MqttConstants.TOPIC);
-                    if (topic != null) {
-                        Subscription parsed = Subscription.parse(topic.toString());
-                        if (!all.contains(parsed)) {
-                            all.add(parsed);
-                        }
+            synchronized (trackingLock) {
+                List<Subscription> all = new ArrayList<>(subscriptions);
+                for (Subscription parsed : parse(bSubscriptions)) {
+                    if (parsed != null && !all.contains(parsed)) {
+                        all.add(parsed);
+                        added.add(parsed);
                     }
                 }
+                Collections.sort(all);
+                subscriptions = List.copyOf(all);
             }
-            Collections.sort(all);
-            subscriptions = List.copyOf(all);
         } catch (Throwable t) {
             LOGGER.log(Level.FINE, "Failed to record an MQTT subscription", t);
         }
+        return added;
+    }
+
+    /**
+     * Takes out the filters a failed subscribe added. Filters subscribed before are kept.
+     */
+    public void subscribeFailed(Object added) {
+        if (!enabled || !(added instanceof List<?> list) || list.isEmpty()) {
+            return;
+        }
+        try {
+            removeSubscriptions(list);
+        } catch (Throwable t) {
+            LOGGER.log(Level.FINE, "Failed to take out a failed MQTT subscription", t);
+        }
+    }
+
+    /**
+     * Takes out the filters the broker refused in its SUBACK (a reason code of 0x80 or more, one per filter in the
+     * order they were sent), if this subscribe added them. The MQTT client reports a refusal in the reason codes
+     * without failing the call.
+     */
+    public void subscribeAcknowledged(BArray bSubscriptions, int[] reasonCodes, Object added) {
+        if (!enabled || reasonCodes == null || !(added instanceof List<?> addedList) || addedList.isEmpty()) {
+            return;
+        }
+        try {
+            List<Subscription> sent = parse(bSubscriptions);
+            if (sent.size() != reasonCodes.length) {
+                return;
+            }
+            List<Subscription> refused = new ArrayList<>();
+            for (int i = 0; i < reasonCodes.length; i++) {
+                if (isFailureCode(reasonCodes[i]) && addedList.contains(sent.get(i))) {
+                    refused.add(sent.get(i));
+                }
+            }
+            removeSubscriptions(refused);
+        } catch (Throwable t) {
+            LOGGER.log(Level.FINE, "Failed to reconcile an MQTT subscription", t);
+        }
+    }
+
+    private void removeSubscriptions(List<?> toRemove) {
+        if (toRemove.isEmpty()) {
+            return;
+        }
+        synchronized (trackingLock) {
+            List<Subscription> all = new ArrayList<>(subscriptions);
+            all.removeAll(toRemove);
+            subscriptions = List.copyOf(all);
+        }
+    }
+
+    private static List<Subscription> parse(BArray bSubscriptions) {
+        List<Subscription> parsed = new ArrayList<>();
+        for (int i = 0; i < bSubscriptions.size(); i++) {
+            Object value = bSubscriptions.get(i);
+            Object topic = value instanceof BMap<?, ?> subscription ? subscription.get(MqttConstants.TOPIC) : null;
+            parsed.add(topic == null ? null : Subscription.parse(topic.toString()));
+        }
+        return parsed;
+    }
+
+    /**
+     * Keeps on a delivery token record whether the broker refused the publish it completes.
+     */
+    public static void recordAcknowledgement(BMap<?, ?> deliveryToken, int[] reasonCodes) {
+        try {
+            if (deliveryToken != null && isFailure(reasonCodes)) {
+                deliveryToken.addNativeData(NATIVE_REFUSED_KEY, Boolean.TRUE);
+            }
+        } catch (Throwable t) {
+            LOGGER.log(Level.FINE, "Failed to keep the outcome of an MQTT publish", t);
+        }
+    }
+
+    /**
+     * Returns whether the broker refused the publish a delivery token record completes.
+     */
+    public static boolean isRefused(Object deliveryToken) {
+        return deliveryToken instanceof BMap<?, ?> record
+                && Boolean.TRUE.equals(record.getNativeData(NATIVE_REFUSED_KEY));
+    }
+
+    /**
+     * Returns whether MQTT 5 reason codes report a failure: any code of 0x80 (128) or more.
+     */
+    public static boolean isFailure(int[] reasonCodes) {
+        if (reasonCodes == null) {
+            return false;
+        }
+        for (int reasonCode : reasonCodes) {
+            if (isFailureCode(reasonCode)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isFailureCode(int reasonCode) {
+        return reasonCode >= MqttReturnCode.RETURN_CODE_UNSPECIFIED_ERROR;
     }
 
     String getType() {
@@ -343,12 +451,17 @@ public final class MqttEventObserver {
      * Records one message a client received into its queue. The client acknowledges a message as soon as it is
      * queued, so it is settled on arrival, and is buffered until the application takes it from a stream.
      */
-    public void clientReceived(MqttMessage message, String topic) {
+    public void clientReceived(MqttMessage message, String topic, BMap<?, ?> record) {
         if (!enabled || message == null) {
             return;
         }
         try {
             Subscription subscription = subscriptionOf(topic);
+            // Kept with the queued message, so taking it out updates the series it was counted in even when a later
+            // subscribe changes which filter its topic matches
+            if (record != null) {
+                record.addNativeData(NATIVE_BUFFERED_KEY, subscription);
+            }
             MqttEventObserverContext received = eventContext(subscription.filter(), subscription.group());
             MqttMetricsUtil.reportEventStage(received, MqttObservabilityConstants.STAGE_RECEIVED,
                     MqttObservabilityConstants.OUTCOME_SUCCESS, NONE, NONE, 1);
@@ -359,7 +472,7 @@ public final class MqttEventObserver {
                     NONE, 1);
             synchronized (trackingLock) {
                 if (!closed) {
-                    buffered.computeIfAbsent(subscription.filter(), key -> new AtomicLong()).incrementAndGet();
+                    buffered.computeIfAbsent(subscription, key -> new AtomicLong()).incrementAndGet();
                     reportBuffered(subscription, 1);
                 }
             }
@@ -370,15 +483,23 @@ public final class MqttEventObserver {
 
     /**
      * Records the application taking a message from the client's queue, or the queue discarding it.
+     *
+     * @param message the queued Ballerina message record
      */
-    public void unbuffered(String topic) {
-        if (!enabled) {
+    public void unbuffered(Object message) {
+        if (!enabled || !(message instanceof BMap<?, ?> record)) {
             return;
         }
         try {
-            Subscription subscription = subscriptionOf(topic);
+            Subscription subscription;
+            if (record.getNativeData(NATIVE_BUFFERED_KEY) instanceof Subscription kept) {
+                subscription = kept;
+            } else {
+                Object topic = record.get(MqttConstants.TOPIC);
+                subscription = subscriptionOf(topic == null ? null : topic.toString());
+            }
             synchronized (trackingLock) {
-                AtomicLong count = buffered.get(subscription.filter());
+                AtomicLong count = buffered.get(subscription);
                 if (count != null && count.get() > 0) {
                     count.decrementAndGet();
                     reportBuffered(subscription, -1);
@@ -398,8 +519,9 @@ public final class MqttEventObserver {
             return;
         }
         try {
+            List<MqttDelivery> removed = new ArrayList<>();
             List<MqttDelivery> released = new ArrayList<>();
-            Map<String, Long> discarded = new HashMap<>();
+            Map<Subscription, Long> discarded = new HashMap<>();
             Map<Subscription, Long> overflowReleased;
             synchronized (trackingLock) {
                 if (closed) {
@@ -409,23 +531,30 @@ public final class MqttEventObserver {
                 overflowReleased = new HashMap<>(overflowUnsettled);
                 overflowUnsettled.clear();
                 for (MqttDelivery delivery : unsettled) {
-                    if (unsettled.remove(delivery) && delivery.finish()) {
-                        released.add(delivery);
+                    // Whoever removes a delivery owns its in-flight decrement. A settlement that finished it but has
+                    // not removed it yet counts its own outcome, and then finds nothing to remove.
+                    if (unsettled.remove(delivery)) {
+                        removed.add(delivery);
+                        if (delivery.finish()) {
+                            released.add(delivery);
+                        }
                     }
                 }
-                buffered.forEach((destination, count) -> discarded.put(destination, count.getAndSet(0)));
+                buffered.forEach((subscription, count) -> discarded.put(subscription, count.getAndSet(0)));
             }
             for (MqttDelivery delivery : released) {
                 reportSettled(delivery, MqttObservabilityConstants.OUTCOME_RELEASED, NONE);
+            }
+            for (MqttDelivery delivery : removed) {
                 reportInflight(delivery, -1);
             }
             overflowReleased.forEach((subscription, count) -> MqttMetricsUtil.reportEventStage(
                     eventContext(subscription.filter(), subscription.group()),
                     MqttObservabilityConstants.STAGE_SETTLED, MqttObservabilityConstants.OUTCOME_RELEASED, NONE,
                     handlerName(), count));
-            discarded.forEach((destination, count) -> {
+            discarded.forEach((subscription, count) -> {
                 if (count > 0) {
-                    reportBuffered(subscriptionOf(destination), -count);
+                    reportBuffered(subscription, -count);
                 }
             });
             linkClosed();
@@ -748,12 +877,34 @@ public final class MqttEventObserver {
             return new Subscription(topic, NONE);
         }
 
+        /**
+         * Matches a topic name against this filter level by level, as the broker does: {@code +} matches exactly
+         * one level, including an empty one ({@code sensors/+/room} matches {@code sensors//room}), {@code #} matches
+         * the parent level and any number of levels below it, and a filter starting with a wildcard does not match
+         * a topic starting with {@code $}. The MQTT client's own matcher does not match empty levels.
+         */
         boolean matches(String topic) {
-            try {
-                return MqttTopicValidator.isMatched(filter, topic);
-            } catch (Throwable t) {
+            if (topic == null) {
                 return false;
             }
+            String[] filterLevels = filter.split("/", -1);
+            String[] topicLevels = topic.split("/", -1);
+            if (topic.startsWith("$") && (filterLevels[0].equals("+") || filterLevels[0].equals("#"))) {
+                return false;
+            }
+            for (int i = 0; i < filterLevels.length; i++) {
+                String level = filterLevels[i];
+                if (level.equals("#")) {
+                    return i == filterLevels.length - 1;
+                }
+                if (i >= topicLevels.length) {
+                    return false;
+                }
+                if (!level.equals("+") && !level.equals(topicLevels[i])) {
+                    return false;
+                }
+            }
+            return filterLevels.length == topicLevels.length;
         }
 
         @Override

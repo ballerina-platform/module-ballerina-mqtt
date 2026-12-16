@@ -28,6 +28,7 @@ import io.ballerina.runtime.api.values.BString;
 import io.ballerina.stdlib.mqtt.observability.MqttEventObserver;
 import io.ballerina.stdlib.mqtt.utils.MqttConstants;
 import io.ballerina.stdlib.mqtt.utils.MqttUtils;
+import org.eclipse.paho.mqttv5.client.IMqttToken;
 import org.eclipse.paho.mqttv5.client.MqttClient;
 import org.eclipse.paho.mqttv5.client.MqttConnectionOptions;
 import org.eclipse.paho.mqttv5.client.persist.MemoryPersistence;
@@ -77,11 +78,12 @@ public final class ListenerActions {
         try {
             subscriber.disconnect();
         } catch (MqttException e) {
+            // The connection can still be up, so the observer keeps observing it
+            MqttEventObserver.of(clientObject).failed(e);
             return MqttUtils.createMqttError(e);
-        } finally {
-            // The service is detached by disconnecting, so the messages it did not acknowledge go back to the broker
-            MqttEventObserver.of(clientObject).closed();
         }
+        // The service is detached by disconnecting, so the messages it did not acknowledge go back to the broker
+        MqttEventObserver.of(clientObject).closed();
         clientObject.addNativeData(MqttConstants.SERVICE, null);
         return null;
     }
@@ -95,12 +97,15 @@ public final class ListenerActions {
                     .getValue(), topicSubscription.getIntValue(MqttConstants.BQOS).intValue());
         }
         MqttEventObserver observer = MqttEventObserver.of(clientObject);
-        // Recorded before subscribing, so the first messages are counted against their topic filter
-        observer.subscribed(subscriptions);
+        // Recorded before subscribing, so the first messages are counted against their topic filter, then
+        // reconciled with what the broker accepted
+        Object added = observer.subscribed(subscriptions);
         try {
-            subscriber.subscribe(mqttSubscriptions);
+            IMqttToken token = subscriber.subscribe(mqttSubscriptions);
+            observer.subscribeAcknowledged(subscriptions, token == null ? null : token.getReasonCodes(), added);
             observer.linkState(true);
         } catch (MqttException e) {
+            observer.subscribeFailed(added);
             observer.failed(e);
             return MqttUtils.createMqttError(e);
         }
@@ -109,28 +114,34 @@ public final class ListenerActions {
 
     public static Object externGracefulStop(BObject clientObject) {
         MqttClient subscriber = (MqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
+        MqttEventObserver observer = MqttEventObserver.of(clientObject);
         try {
             subscriber.disconnect();
+            observer.linkState(false);
             subscriber.close();
         } catch (MqttException e) {
+            // Retired only once the stop succeeds: a failed one can leave the connection usable
+            observer.failed(e);
             return MqttUtils.createMqttError(e);
-        } finally {
-            MqttEventObserver.of(clientObject).closed();
         }
+        observer.closed();
         clientObject.addNativeData(MqttConstants.SERVICE, null);
         return null;
     }
 
     public static Object externImmediateStop(BObject clientObject) {
         MqttClient subscriber = (MqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
+        MqttEventObserver observer = MqttEventObserver.of(clientObject);
         try {
             subscriber.disconnectForcibly();
+            observer.linkState(false);
             subscriber.close();
         } catch (MqttException e) {
+            // Retired only once the stop succeeds: a failed one can leave the connection usable
+            observer.failed(e);
             return MqttUtils.createMqttError(e);
-        } finally {
-            MqttEventObserver.of(clientObject).closed();
         }
+        observer.closed();
         clientObject.addNativeData(MqttConstants.SERVICE, null);
         return null;
     }
