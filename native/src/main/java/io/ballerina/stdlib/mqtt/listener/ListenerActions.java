@@ -78,8 +78,8 @@ public final class ListenerActions {
         try {
             subscriber.disconnect();
         } catch (MqttException e) {
-            // The connection can still be up, so the observer keeps observing it
-            MqttEventObserver.of(clientObject).failed(e);
+            // Retired only when no connection is left; otherwise the connection can still be up
+            MqttEventObserver.of(clientObject).stopFailed(e);
             return MqttUtils.createMqttError(e);
         }
         // The service is detached by disconnecting, so the messages it did not acknowledge go back to the broker
@@ -120,8 +120,8 @@ public final class ListenerActions {
             observer.linkState(false);
             subscriber.close();
         } catch (MqttException e) {
-            // Retired only once the stop succeeds: a failed one can leave the connection usable
-            observer.failed(e);
+            // Retired only when no connection is left: a failed stop can leave the connection usable
+            observer.stopFailed(e);
             return MqttUtils.createMqttError(e);
         }
         observer.closed();
@@ -137,8 +137,8 @@ public final class ListenerActions {
             observer.linkState(false);
             subscriber.close();
         } catch (MqttException e) {
-            // Retired only once the stop succeeds: a failed one can leave the connection usable
-            observer.failed(e);
+            // Retired only when no connection is left: a failed stop can leave the connection usable
+            observer.stopFailed(e);
             return MqttUtils.createMqttError(e);
         }
         observer.closed();

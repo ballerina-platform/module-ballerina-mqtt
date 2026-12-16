@@ -34,14 +34,19 @@ import org.eclipse.paho.mqttv5.common.MqttMessage;
 import org.eclipse.paho.mqttv5.common.packet.MqttReturnCode;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -59,8 +64,8 @@ public final class MqttEventObserver {
     private static final String NATIVE_DATA_KEY = "MqttEventObserver";
     // Native data of a queued client message: the subscription its buffered count is in
     private static final String NATIVE_BUFFERED_KEY = "MqttBufferedSubscription";
-    // Native data of a delivery token record: the broker refused the publish
-    private static final String NATIVE_REFUSED_KEY = "MqttPublishRefused";
+    // How long a publish waits for the MQTT client to report its acknowledgement after the publish call returned
+    private static final Duration ACKNOWLEDGEMENT_WAIT = Duration.ofSeconds(1);
     private static final MqttEventObserver DISABLED = new MqttEventObserver(false,
             MqttObservabilityConstants.TYPE_CLIENT, null);
 
@@ -73,6 +78,14 @@ public final class MqttEventObserver {
 
     // The topic filters subscribed to, without a $share/<group>/ prefix, each with its consumer group
     private volatile List<Subscription> subscriptions = List.of();
+    // Guarded by trackingLock: filters the broker granted, and how many subscribes in progress name each filter. A
+    // filter is taken out only when the broker did not grant it and no subscribe in progress names it.
+    private final Set<Subscription> grantedSubscriptions = new HashSet<>();
+    private final Map<Subscription, Integer> pendingSubscriptions = new HashMap<>();
+    // Publishes waiting for their acknowledgement, by the identity of the message sent: the MQTT client reports each
+    // acknowledgement with the message object that was published
+    private final Map<MqttMessage, CompletableFuture<Boolean>> awaitingAcknowledgement =
+            Collections.synchronizedMap(new IdentityHashMap<>());
     private LinkState linkState = LinkState.NEW;
 
     // Messages a listener handed to the application and that are not settled yet
@@ -149,20 +162,24 @@ public final class MqttEventObserver {
      * first messages (retained ones arrive at once) are matched, and then {@link #subscribeAcknowledged} or
      * {@link #subscribeFailed} with what it returns.
      *
-     * @return the filters this call added, which are taken out again if the broker refuses them
+     * @return the filters this call names, to pass on when its outcome is known
      */
     public Object subscribed(BArray bSubscriptions) {
-        List<Subscription> added = new ArrayList<>();
+        List<Subscription> named = new ArrayList<>();
         if (!enabled || bSubscriptions == null) {
-            return added;
+            return named;
         }
         try {
             synchronized (trackingLock) {
                 List<Subscription> all = new ArrayList<>(subscriptions);
                 for (Subscription parsed : parse(bSubscriptions)) {
-                    if (parsed != null && !all.contains(parsed)) {
+                    if (parsed == null) {
+                        continue;
+                    }
+                    named.add(parsed);
+                    pendingSubscriptions.merge(parsed, 1, Integer::sum);
+                    if (!all.contains(parsed)) {
                         all.add(parsed);
-                        added.add(parsed);
                     }
                 }
                 Collections.sort(all);
@@ -171,56 +188,70 @@ public final class MqttEventObserver {
         } catch (Throwable t) {
             LOGGER.log(Level.FINE, "Failed to record an MQTT subscription", t);
         }
-        return added;
+        return named;
     }
 
     /**
-     * Takes out the filters a failed subscribe added. Filters subscribed before are kept.
+     * Records a subscribe that failed: the filters it named are taken out, unless the broker granted them before or
+     * another subscribe still in progress names them.
      */
-    public void subscribeFailed(Object added) {
-        if (!enabled || !(added instanceof List<?> list) || list.isEmpty()) {
+    public void subscribeFailed(Object named) {
+        if (!enabled || !(named instanceof List<?> list) || list.isEmpty()) {
             return;
         }
         try {
-            removeSubscriptions(list);
+            settleSubscriptions(list, List.of());
         } catch (Throwable t) {
             LOGGER.log(Level.FINE, "Failed to take out a failed MQTT subscription", t);
         }
     }
 
     /**
-     * Takes out the filters the broker refused in its SUBACK (a reason code of 0x80 or more, one per filter in the
-     * order they were sent), if this subscribe added them. The MQTT client reports a refusal in the reason codes
-     * without failing the call.
+     * Records the broker's SUBACK, one reason code per filter in the order they were sent: a filter is granted when
+     * any of its entries has a code below 0x80. A filter that was not granted is taken out unless the broker granted
+     * it before or another subscribe still in progress names it. The MQTT client reports a refusal in the reason
+     * codes without failing the call. Without reason codes that line up with the filters, all count as granted.
      */
-    public void subscribeAcknowledged(BArray bSubscriptions, int[] reasonCodes, Object added) {
-        if (!enabled || reasonCodes == null || !(added instanceof List<?> addedList) || addedList.isEmpty()) {
+    public void subscribeAcknowledged(BArray bSubscriptions, int[] reasonCodes, Object named) {
+        if (!enabled || !(named instanceof List<?> list) || list.isEmpty()) {
             return;
         }
         try {
             List<Subscription> sent = parse(bSubscriptions);
-            if (sent.size() != reasonCodes.length) {
-                return;
-            }
-            List<Subscription> refused = new ArrayList<>();
-            for (int i = 0; i < reasonCodes.length; i++) {
-                if (isFailureCode(reasonCodes[i]) && addedList.contains(sent.get(i))) {
-                    refused.add(sent.get(i));
+            List<Object> granted = new ArrayList<>();
+            if (reasonCodes == null || sent.size() != reasonCodes.length) {
+                granted.addAll(list);
+            } else {
+                for (int i = 0; i < reasonCodes.length; i++) {
+                    if (!isFailureCode(reasonCodes[i]) && sent.get(i) != null) {
+                        granted.add(sent.get(i));
+                    }
                 }
             }
-            removeSubscriptions(refused);
+            settleSubscriptions(list, granted);
         } catch (Throwable t) {
             LOGGER.log(Level.FINE, "Failed to reconcile an MQTT subscription", t);
         }
     }
 
-    private void removeSubscriptions(List<?> toRemove) {
-        if (toRemove.isEmpty()) {
-            return;
-        }
+    // Ends one subscribe's claim on the filters it named, and takes out those nobody holds any more
+    private void settleSubscriptions(List<?> named, List<?> granted) {
         synchronized (trackingLock) {
+            for (Object subscription : granted) {
+                if (subscription instanceof Subscription grantedSubscription) {
+                    grantedSubscriptions.add(grantedSubscription);
+                }
+            }
+            for (Object subscription : named) {
+                if (subscription instanceof Subscription namedSubscription) {
+                    pendingSubscriptions.computeIfPresent(namedSubscription, (key, count) -> count > 1 ? count - 1
+                            : null);
+                }
+            }
             List<Subscription> all = new ArrayList<>(subscriptions);
-            all.removeAll(toRemove);
+            all.removeIf(subscription -> named.contains(subscription)
+                    && !grantedSubscriptions.contains(subscription)
+                    && !pendingSubscriptions.containsKey(subscription));
             subscriptions = List.copyOf(all);
         }
     }
@@ -236,24 +267,67 @@ public final class MqttEventObserver {
     }
 
     /**
-     * Keeps on a delivery token record whether the broker refused the publish it completes.
+     * Records that a publish of this message is about to be sent, so its acknowledgement can be told apart from
+     * those of other publishes running on the same client at the same time.
      */
-    public static void recordAcknowledgement(BMap<?, ?> deliveryToken, int[] reasonCodes) {
+    public void expectAcknowledgement(MqttMessage message) {
+        // A QoS 0 publish has no acknowledgement that could refuse it
+        if (!enabled || message == null || message.getQos() == 0) {
+            return;
+        }
         try {
-            if (deliveryToken != null && isFailure(reasonCodes)) {
-                deliveryToken.addNativeData(NATIVE_REFUSED_KEY, Boolean.TRUE);
-            }
+            awaitingAcknowledgement.put(message, new CompletableFuture<>());
         } catch (Throwable t) {
-            LOGGER.log(Level.FINE, "Failed to keep the outcome of an MQTT publish", t);
+            LOGGER.log(Level.FINE, "Failed to wait for the acknowledgement of an MQTT publish", t);
         }
     }
 
     /**
-     * Returns whether the broker refused the publish a delivery token record completes.
+     * Stops waiting for the acknowledgement of a publish that failed.
      */
-    public static boolean isRefused(Object deliveryToken) {
-        return deliveryToken instanceof BMap<?, ?> record
-                && Boolean.TRUE.equals(record.getNativeData(NATIVE_REFUSED_KEY));
+    public void forgetAcknowledgement(MqttMessage message) {
+        if (enabled && message != null) {
+            awaitingAcknowledgement.remove(message);
+        }
+    }
+
+    /**
+     * Records the broker's acknowledgement of a published message, as the MQTT client reports it with the message
+     * it delivered.
+     */
+    public void acknowledged(MqttMessage message, int[] reasonCodes) {
+        if (!enabled || message == null) {
+            return;
+        }
+        try {
+            CompletableFuture<Boolean> acknowledgement = awaitingAcknowledgement.get(message);
+            if (acknowledgement != null) {
+                acknowledgement.complete(isFailure(reasonCodes));
+            }
+        } catch (Throwable t) {
+            LOGGER.log(Level.FINE, "Failed to record the acknowledgement of an MQTT publish", t);
+        }
+    }
+
+    /**
+     * Returns whether the broker refused this message's publish (a PUBACK or PUBREC reason code of 0x80 or more),
+     * which the MQTT client reports without an error. The client reports the acknowledgement just after the publish
+     * call returns, so this waits briefly for it; without one, the publish counts as accepted.
+     */
+    public boolean refused(MqttMessage message) {
+        if (!enabled || message == null) {
+            return false;
+        }
+        try {
+            CompletableFuture<Boolean> acknowledgement = awaitingAcknowledgement.remove(message);
+            return acknowledgement != null
+                    && acknowledgement.get(ACKNOWLEDGEMENT_WAIT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     /**
@@ -604,6 +678,28 @@ public final class MqttEventObserver {
         } catch (Throwable t) {
             LOGGER.log(Level.FINE, "Failed to record the MQTT link state", t);
         }
+    }
+
+    /**
+     * Records a stop, detach or close that failed. When the error says no connection is left (the client was already
+     * disconnected or closed), nothing more can happen to the unsettled messages, so the observer is closed as if
+     * the stop had succeeded; otherwise the connection may still be usable and it keeps observing it.
+     */
+    public void stopFailed(Throwable error) {
+        if (isNoConnectionLeft(error)) {
+            closed();
+        } else {
+            failed(error);
+        }
+    }
+
+    static boolean isNoConnectionLeft(Throwable error) {
+        if (error instanceof MqttException mqttException) {
+            int reasonCode = mqttException.getReasonCode();
+            return reasonCode == MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED
+                    || reasonCode == MqttClientException.REASON_CODE_CLIENT_CLOSED;
+        }
+        return false;
     }
 
     /**

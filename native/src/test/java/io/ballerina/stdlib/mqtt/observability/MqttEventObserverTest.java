@@ -401,7 +401,8 @@ public class MqttEventObserverTest {
     @Test
     public void testRefusedAndFailedSubscriptionsAreTakenOut() {
         MqttEventObserver observer = listener();
-        observer.subscribed(subscriptions("kept/#"));
+        BArray earlier = subscriptions("kept/#");
+        observer.subscribeAcknowledged(earlier, new int[]{1}, observer.subscribed(earlier));
         BArray sent = subscriptions("sensors/#", "sensors/+/temp", "kept/#");
         Object added = observer.subscribed(sent);
         Assert.assertEquals(observer.destinationOf("sensors/a/temp"), "sensors/#");
@@ -420,12 +421,46 @@ public class MqttEventObserverTest {
         Assert.assertEquals(observer.destinationOf("failed/1"), "failed/1");
         Assert.assertEquals(observer.destinationOf("kept/1"), "kept/#");
 
-        // Reason codes that do not line up with the filters change nothing
+        // Reason codes that do not line up with the filters count as granted
         Object mismatched = observer.subscribed(subscriptions("x/#"));
         observer.subscribeAcknowledged(subscriptions("x/#"), new int[]{0x80, 0x80}, mismatched);
-        observer.subscribeAcknowledged(subscriptions("x/#"), null, mismatched);
+        Object withoutCodes = observer.subscribed(subscriptions("y/#"));
+        observer.subscribeAcknowledged(subscriptions("y/#"), null, withoutCodes);
         observer.subscribeFailed("not a list");
         Assert.assertEquals(observer.destinationOf("x/1"), "x/#");
+        Assert.assertEquals(observer.destinationOf("y/1"), "y/#");
+    }
+
+    @Test
+    public void testFilterGrantedForAnyEntryIsKept() {
+        MqttEventObserver observer = listener();
+        // The same filter twice with different QoS: the broker refuses the first entry and grants the second
+        BArray sent = subscriptions("dup/#", "dup/#");
+        observer.subscribeAcknowledged(sent, new int[]{0x87, 1}, observer.subscribed(sent));
+        Assert.assertEquals(observer.destinationOf("dup/1"), "dup/#");
+    }
+
+    @Test
+    public void testOverlappingSubscribesKeepWhatTheOtherConfirmed() {
+        MqttEventObserver observer = listener();
+        BArray first = subscriptions("shared/#");
+        BArray second = subscriptions("shared/#", "only-second/#");
+        Object firstNamed = observer.subscribed(first);
+        Object secondNamed = observer.subscribed(second);
+
+        // The second subscribe succeeds, then the first one fails
+        observer.subscribeAcknowledged(second, new int[]{1, 1}, secondNamed);
+        observer.subscribeFailed(firstNamed);
+        Assert.assertEquals(observer.destinationOf("shared/1"), "shared/#");
+
+        // A failure while another subscribe naming the filter is still in progress keeps it, until that one fails too
+        BArray third = subscriptions("pending/#");
+        Object thirdNamed = observer.subscribed(third);
+        Object fourthNamed = observer.subscribed(third);
+        observer.subscribeFailed(thirdNamed);
+        Assert.assertEquals(observer.destinationOf("pending/1"), "pending/#");
+        observer.subscribeFailed(fourthNamed);
+        Assert.assertEquals(observer.destinationOf("pending/1"), "pending/1");
     }
 
     @Test
@@ -435,14 +470,50 @@ public class MqttEventObserverTest {
         Assert.assertFalse(MqttEventObserver.isFailure(new int[]{0x10}));
         Assert.assertFalse(MqttEventObserver.isFailure(null));
 
-        BMap<BString, Object> refused = ValueCreator.createMapValue();
-        MqttEventObserver.recordAcknowledgement(refused, new int[]{0x87});
-        BMap<BString, Object> accepted = ValueCreator.createMapValue();
-        MqttEventObserver.recordAcknowledgement(accepted, new int[]{0});
-        MqttEventObserver.recordAcknowledgement(null, new int[]{0x87});
-        Assert.assertTrue(MqttEventObserver.isRefused(refused));
-        Assert.assertFalse(MqttEventObserver.isRefused(accepted));
-        Assert.assertFalse(MqttEventObserver.isRefused("not a record"));
+        MqttEventObserver observer = client();
+        MqttMessage refusedMessage = message(1, "a");
+        MqttMessage acceptedMessage = message(1, "b");
+        observer.expectAcknowledgement(refusedMessage);
+        observer.expectAcknowledgement(acceptedMessage);
+        // Acknowledgements arrive in the other order than the publishes
+        observer.acknowledged(acceptedMessage, new int[]{0});
+        observer.acknowledged(refusedMessage, new int[]{0x87});
+        observer.acknowledged(message(1, "not published"), new int[]{0x87});
+
+        Assert.assertTrue(observer.refused(refusedMessage));
+        Assert.assertFalse(observer.refused(acceptedMessage));
+        // Taken once: asking again finds nothing to wait for
+        Assert.assertFalse(observer.refused(refusedMessage));
+
+        MqttMessage qos0 = message(0, "c");
+        observer.expectAcknowledgement(qos0);
+        Assert.assertFalse(observer.refused(qos0), "a QoS 0 publish has no acknowledgement to wait for");
+
+        MqttMessage failed = message(1, "d");
+        observer.expectAcknowledgement(failed);
+        observer.forgetAcknowledgement(failed);
+        Assert.assertFalse(observer.refused(failed));
+    }
+
+    @Test
+    public void testStopOnADisconnectedClientReleasesWhatWasInFlight() {
+        MqttEventObserver observer = listener();
+        observer.linkState(true);
+        observer.received(message(1, "x"), "events");
+
+        // A refused close of a connected client keeps observing it
+        observer.stopFailed(new MqttException(MqttClientException.REASON_CODE_CLIENT_CONNECTED));
+        Assert.assertEquals(observer.inflight(), 1);
+        Assert.assertEquals(gauge(LINKS, Map.of("type", "listener")), 1.0);
+
+        // A stop that finds the client already disconnected has nothing left to wait for
+        observer.stopFailed(new MqttException(MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED));
+        Assert.assertEquals(observer.inflight(), 0);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released")), 1);
+        Assert.assertEquals(gauge(LINKS, Map.of("type", "listener")), 0.0);
+        Assert.assertTrue(MqttEventObserver.isNoConnectionLeft(
+                new MqttException(MqttClientException.REASON_CODE_CLIENT_CLOSED)));
+        Assert.assertFalse(MqttEventObserver.isNoConnectionLeft(new IOException("x")));
     }
 
     @Test

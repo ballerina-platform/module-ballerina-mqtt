@@ -131,22 +131,27 @@ public final class ClientActions {
         MqttEventObserver observer = MqttEventObserver.of(clientObject);
         ObserverContext observerContext = MqttTracingUtil.startCall(env, observer, topic.getValue());
         MqttTracingUtil.tracePublish(observerContext, mqttMessage);
+        observer.expectAcknowledgement(mqttMessage);
         return env.yieldAndRun(() -> {
             try {
                 publisher.publish(topic.getValue(), mqttMessage);
                 LinkedBlockingQueue deliveryTokenQueue = (LinkedBlockingQueue) clientObject
                         .getNativeData(DELIVERY_TOKEN_QUEUE);
                 Object deliveryToken = deliveryTokenQueue.take();
-                // A refusal in the broker's acknowledgement is a failed publish, though the call itself succeeds
-                boolean refused = MqttEventObserver.isRefused(deliveryToken);
+                // A refusal in the broker's acknowledgement of this message is a failed publish, though the call
+                // itself succeeds. It is looked up by the message, not taken from the shared token queue, which
+                // publishes running at the same time share.
+                boolean refused = observer.refused(mqttMessage);
                 observer.published(topic.getValue(), !refused, mqttMessage.getPayload().length);
                 observer.linkState(true);
                 return deliveryToken;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                observer.forgetAcknowledgement(mqttMessage);
                 observer.published(topic.getValue(), false, 0);
                 return MqttUtils.createMqttError(e);
             } catch (MqttException e) {
+                observer.forgetAcknowledgement(mqttMessage);
                 observer.published(topic.getValue(), false, 0);
                 observer.failed(e);
                 return MqttUtils.createMqttError(e);
@@ -180,7 +185,9 @@ public final class ClientActions {
         try {
             publisher.close();
         } catch (MqttException e) {
-            // Close refuses a client that is still connected, which keeps working, so the observer keeps observing it
+            // Close refuses a client that is still connected, which keeps working, so the observer keeps observing
+            // it; it is retired only when the error says no connection is left
+            observer.stopFailed(e);
             return MqttUtils.createMqttError(e);
         }
         observer.closed();

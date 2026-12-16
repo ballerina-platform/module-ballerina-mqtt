@@ -78,8 +78,12 @@ public class MqttClientCallbackImpl implements MqttCallback {
     public void deliveryComplete(IMqttToken token) {
         BMap<BString, Object> bMqttToken = getMqttDeliveryToken(token);
         // The broker can refuse a QoS 1 or 2 publish with a reason code in its PUBACK or PUBREC, which the MQTT client
-        // reports here without an error; kept on the token for the publish to count
-        MqttEventObserver.recordAcknowledgement(bMqttToken, token.getReasonCodes());
+        // reports here without an error, with the message that was published
+        try {
+            observer.acknowledged(token.getMessage(), token.getReasonCodes());
+        } catch (MqttException e) {
+            // The token always carries its message; nothing to record without it
+        }
         try {
             deliveryTokenQueue.put(bMqttToken);
         } catch (InterruptedException exception) {
