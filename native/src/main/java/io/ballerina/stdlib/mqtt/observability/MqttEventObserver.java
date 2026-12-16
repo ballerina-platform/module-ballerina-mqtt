@@ -318,8 +318,9 @@ public final class MqttEventObserver {
         if (!enabled || message == null) {
             return false;
         }
+        // Stays registered while waiting, so an acknowledgement reported during the wait still reaches it
+        CompletableFuture<Boolean> acknowledgement = awaitingAcknowledgement.get(message);
         try {
-            CompletableFuture<Boolean> acknowledgement = awaitingAcknowledgement.remove(message);
             return acknowledgement != null
                     && acknowledgement.get(ACKNOWLEDGEMENT_WAIT.toMillis(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
@@ -327,6 +328,10 @@ public final class MqttEventObserver {
             return false;
         } catch (Throwable t) {
             return false;
+        } finally {
+            if (acknowledgement != null) {
+                awaitingAcknowledgement.remove(message, acknowledgement);
+            }
         }
     }
 

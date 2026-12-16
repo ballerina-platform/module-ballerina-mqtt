@@ -496,6 +496,32 @@ public class MqttEventObserverTest {
     }
 
     @Test
+    public void testAcknowledgementArrivingDuringTheWaitIsSeen() throws InterruptedException {
+        MqttEventObserver observer = client();
+        MqttMessage refusedMessage = message(1, "late");
+        observer.expectAcknowledgement(refusedMessage);
+        // As when another publish took this one's queued token: the acknowledgement comes after the wait began
+        Thread acknowledger = Thread.ofVirtual().start(() -> {
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            observer.acknowledged(refusedMessage, new int[]{0x87});
+        });
+
+        long start = System.nanoTime();
+        boolean refused = observer.refused(refusedMessage);
+        long waitedMillis = (System.nanoTime() - start) / 1_000_000;
+        acknowledger.join();
+
+        Assert.assertTrue(refused, "an acknowledgement reported during the wait reaches the waiting publish");
+        Assert.assertTrue(waitedMillis < 900, "the publish returns once its acknowledgement arrives: " + waitedMillis);
+        // The entry is gone once the wait is over
+        Assert.assertFalse(observer.refused(refusedMessage));
+    }
+
+    @Test
     public void testStopOnADisconnectedClientReleasesWhatWasInFlight() {
         MqttEventObserver observer = listener();
         observer.linkState(true);
