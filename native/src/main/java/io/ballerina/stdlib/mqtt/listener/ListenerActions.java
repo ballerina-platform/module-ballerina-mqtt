@@ -25,6 +25,7 @@ import io.ballerina.runtime.api.values.BError;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
+import io.ballerina.stdlib.mqtt.observability.MqttEventObserver;
 import io.ballerina.stdlib.mqtt.utils.MqttConstants;
 import io.ballerina.stdlib.mqtt.utils.MqttUtils;
 import org.eclipse.paho.mqttv5.client.MqttClient;
@@ -48,11 +49,15 @@ public final class ListenerActions {
             boolean manualAcks = listenerConfiguration.getBooleanValue(StringUtils
                     .fromString(MqttConstants.MANUAL_ACKS));
             subscriber.setManualAcks(manualAcks);
+            clientObject.addNativeData(MqttConstants.MANUAL_ACKS, manualAcks);
+            MqttEventObserver.attachToListener(clientObject, serverUri, listenerConfiguration);
             subscriber.connect(options);
+            MqttEventObserver.of(clientObject).linkState(true);
             clientObject.addNativeData(MqttConstants.MQTT_CLIENT, subscriber);
         } catch (BError e) {
             return e;
         } catch (Exception e) {
+            MqttEventObserver.of(clientObject).failed(e);
             return MqttUtils.createMqttError(e);
         }
         return null;
@@ -61,7 +66,9 @@ public final class ListenerActions {
     public static Object externAttach(Environment environment, BObject clientObject, BObject service, Object topics) {
         clientObject.addNativeData("service", service);
         MqttClient subscriber = (MqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
-        subscriber.setCallback(new MqttListenerCallbackImpl(environment, service, subscriber));
+        boolean manualAcks = Boolean.TRUE.equals(clientObject.getNativeData(MqttConstants.MANUAL_ACKS));
+        subscriber.setCallback(new MqttListenerCallbackImpl(environment, service, subscriber,
+                MqttEventObserver.of(clientObject), manualAcks));
         return null;
     }
 
@@ -71,6 +78,9 @@ public final class ListenerActions {
             subscriber.disconnect();
         } catch (MqttException e) {
             return MqttUtils.createMqttError(e);
+        } finally {
+            // The service is detached by disconnecting, so the messages it did not acknowledge go back to the broker
+            MqttEventObserver.of(clientObject).closed();
         }
         clientObject.addNativeData(MqttConstants.SERVICE, null);
         return null;
@@ -84,9 +94,14 @@ public final class ListenerActions {
             mqttSubscriptions[i] = new MqttSubscription(topicSubscription.getStringValue(MqttConstants.TOPIC)
                     .getValue(), topicSubscription.getIntValue(MqttConstants.BQOS).intValue());
         }
+        MqttEventObserver observer = MqttEventObserver.of(clientObject);
+        // Recorded before subscribing, so the first messages are counted against their topic filter
+        observer.subscribed(subscriptions);
         try {
             subscriber.subscribe(mqttSubscriptions);
+            observer.linkState(true);
         } catch (MqttException e) {
+            observer.failed(e);
             return MqttUtils.createMqttError(e);
         }
         return null;
@@ -99,6 +114,8 @@ public final class ListenerActions {
             subscriber.close();
         } catch (MqttException e) {
             return MqttUtils.createMqttError(e);
+        } finally {
+            MqttEventObserver.of(clientObject).closed();
         }
         clientObject.addNativeData(MqttConstants.SERVICE, null);
         return null;
@@ -111,6 +128,8 @@ public final class ListenerActions {
             subscriber.close();
         } catch (MqttException e) {
             return MqttUtils.createMqttError(e);
+        } finally {
+            MqttEventObserver.of(clientObject).closed();
         }
         clientObject.addNativeData(MqttConstants.SERVICE, null);
         return null;

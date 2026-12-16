@@ -1,0 +1,503 @@
+/*
+ * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com) All Rights Reserved.
+ *
+ * WSO2 LLC. licenses this file to you under the Apache License,
+ * Version 2.0 (the "License"); you may not use this file except
+ * in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+package io.ballerina.stdlib.mqtt.observability;
+
+import io.ballerina.runtime.api.creators.TypeCreator;
+import io.ballerina.runtime.api.creators.ValueCreator;
+import io.ballerina.runtime.api.types.PredefinedTypes;
+import io.ballerina.runtime.api.utils.StringUtils;
+import io.ballerina.runtime.api.values.BArray;
+import io.ballerina.runtime.api.values.BMap;
+import io.ballerina.runtime.api.values.BObject;
+import io.ballerina.runtime.api.values.BString;
+import io.ballerina.runtime.observability.metrics.Metric;
+import io.ballerina.stdlib.mqtt.utils.MqttConstants;
+import org.eclipse.paho.mqttv5.client.MqttClientException;
+import org.eclipse.paho.mqttv5.common.MqttException;
+import org.eclipse.paho.mqttv5.common.MqttMessage;
+import org.eclipse.paho.mqttv5.common.packet.MqttProperties;
+import org.testng.Assert;
+import org.testng.annotations.AfterMethod;
+import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.Test;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static io.ballerina.stdlib.mqtt.observability.ObservabilityTestSupport.counter;
+import static io.ballerina.stdlib.mqtt.observability.ObservabilityTestSupport.gauge;
+import static io.ballerina.stdlib.mqtt.observability.ObservabilityTestSupport.metrics;
+import static io.ballerina.stdlib.mqtt.observability.ObservabilityTestSupport.tagsOf;
+
+/**
+ * Tests the {@code event_*} metrics and the bookkeeping of the MQTT event observer.
+ */
+public class MqttEventObserverTest {
+
+    private static final String EVENTS = "event_total";
+    private static final String INPROGRESS = "event_inprogress";
+    private static final String LINKS = "event_links_active";
+    private static final String BYTES = "event_bytes_transferred_total";
+    private static final Set<String> EVENT_TOTAL_TAGS = Set.of("module", "protocol", "type", "server.address",
+            "server.port", "destination.template", "destination.kind", "consumer.group", "destination.partition",
+            "event.stage", "event.outcome", "event.outcome_reason", "handler.name", "event.type", "event.backfill");
+
+    @BeforeMethod
+    public void enableMetrics() {
+        ObservabilityTestSupport.enableMetrics();
+    }
+
+    @AfterMethod
+    public void disableMetrics() {
+        ObservabilityTestSupport.disableMetrics();
+    }
+
+    @Test
+    public void testParsesServerUris() {
+        Assert.assertEquals(MqttEventObserver.parseServerUri("tcp://Broker.Example.com:1884"),
+                new String[]{"broker.example.com", "1884"});
+        Assert.assertEquals(MqttEventObserver.parseServerUri("ssl://broker"), new String[]{"broker", "8883"});
+        Assert.assertEquals(MqttEventObserver.parseServerUri("mqtts://broker"), new String[]{"broker", "8883"});
+        Assert.assertEquals(MqttEventObserver.parseServerUri("ws://broker/mqtt"), new String[]{"broker", "80"});
+        Assert.assertEquals(MqttEventObserver.parseServerUri("wss://user:secret@broker?x=1"),
+                new String[]{"broker", "443"});
+        Assert.assertEquals(MqttEventObserver.parseServerUri("tcp://[::1]:1883"), new String[]{"::1", "1883"});
+        Assert.assertEquals(MqttEventObserver.parseServerUri("tcp://[::1]"), new String[]{"::1", "1883"});
+        Assert.assertEquals(MqttEventObserver.parseServerUri("localhost"), new String[]{"localhost", "1883"});
+        Assert.assertEquals(MqttEventObserver.parseServerUri("local://broker"), new String[]{"broker", "none"});
+        Assert.assertEquals(MqttEventObserver.parseServerUri("tcp://broker:"), new String[]{"broker", "1883"});
+        Assert.assertEquals(MqttEventObserver.parseServerUri("tcp://[::1"), new String[]{"none", "none"});
+        Assert.assertEquals(MqttEventObserver.parseServerUri("tcp://:1883"), new String[]{"none", "none"});
+        Assert.assertEquals(MqttEventObserver.parseServerUri(" "), new String[]{"none", "none"});
+        Assert.assertEquals(MqttEventObserver.parseServerUri(null), new String[]{"none", "none"});
+    }
+
+    @Test
+    public void testAttachUsesTheFirstConfiguredServerUri() {
+        BObject client = ObservabilityTestSupport.nativeDataObject();
+        BMap<BString, Object> connectionConfig = ValueCreator.createMapValue();
+        connectionConfig.put(MqttConstants.SERVER_URIS, ValueCreator.createArrayValue(new BString[]{
+                StringUtils.fromString("ssl://first.example.com"), StringUtils.fromString("tcp://second:1883")}));
+        BMap<BString, Object> configuration = ValueCreator.createMapValue();
+        configuration.put(MqttConstants.CONNECTION_CONFIGURATION, connectionConfig);
+
+        MqttEventObserver.attachToClient(client, StringUtils.fromString("tcp://ignored:1883"), configuration);
+
+        MqttEventObserver observer = MqttEventObserver.of(client);
+        Assert.assertTrue(observer.isEnabled());
+        Assert.assertEquals(observer.getServerAddress(), "first.example.com");
+        Assert.assertEquals(observer.getServerPort(), "8883");
+        Assert.assertEquals(observer.getType(), MqttObservabilityConstants.TYPE_CLIENT);
+        // The link series exists at 0 before the first connection
+        Assert.assertEquals(metrics(LINKS, Map.of("type", "client")).size(), 1);
+        Assert.assertEquals(gauge(LINKS, Map.of("type", "client")), 0.0);
+    }
+
+    @Test
+    public void testAttachListenerWithoutServerUris() {
+        BObject listener = ObservabilityTestSupport.nativeDataObject();
+        MqttEventObserver.attachToListener(listener, StringUtils.fromString("tcp://broker:1885"),
+                ValueCreator.createMapValue());
+        MqttEventObserver observer = MqttEventObserver.of(listener);
+        Assert.assertEquals(observer.getServerAddress(), "broker");
+        Assert.assertEquals(observer.getServerPort(), "1885");
+        Assert.assertEquals(observer.getType(), MqttObservabilityConstants.TYPE_LISTENER);
+
+        BObject caller = ObservabilityTestSupport.nativeDataObject();
+        observer.shareWith(caller);
+        Assert.assertSame(MqttEventObserver.of(caller), observer);
+    }
+
+    @Test
+    public void testNothingIsAttachedWhenMetricsAreDisabled() {
+        ObservabilityTestSupport.disableMetrics();
+        BObject client = ObservabilityTestSupport.nativeDataObject();
+        MqttEventObserver.attachToClient(client, StringUtils.fromString("tcp://broker"), null);
+        MqttEventObserver observer = MqttEventObserver.of(client);
+        Assert.assertFalse(observer.isEnabled());
+        Assert.assertSame(observer, MqttEventObserver.of(null));
+        Assert.assertFalse(MqttEventObserver.of(ObservabilityTestSupport.nativeDataObject()).isEnabled());
+    }
+
+    @Test
+    public void testDisabledObserverRecordsNothing() {
+        MqttEventObserver observer = MqttEventObserver.of(null);
+        MqttDelivery delivery = observer.received(message(1, "payload"), "topic");
+        Assert.assertNotNull(delivery);
+        observer.settled(delivery, null);
+        observer.autoSettled(delivery, MqttObservabilityConstants.NONE);
+        observer.skipped(delivery, MqttObservabilityConstants.REASON_NO_HANDLER_MATCHED);
+        observer.published("topic", true, 10);
+        observer.clientReceived(message(1, "payload"), "topic");
+        observer.unbuffered("topic");
+        observer.subscribed(subscriptions("topic"));
+        observer.linkState(true);
+        observer.failed(new IOException("down"));
+        observer.closed();
+        observer.shareWith(ObservabilityTestSupport.nativeDataObject());
+        Assert.assertEquals(metrics(EVENTS, Map.of()).size(), 0);
+        Assert.assertEquals(metrics(LINKS, Map.of()).size(), 0);
+    }
+
+    @Test
+    public void testListenerDeliveryIsInFlightUntilSettled() {
+        MqttEventObserver observer = listener();
+        observer.subscribed(subscriptions("sensors/+/temp"));
+
+        MqttDelivery delivery = observer.received(message(1, "21.5"), "sensors/1/temp");
+
+        Map<String, String> destination = Map.of("destination.template", "sensors/+/temp");
+        Assert.assertEquals(counter(EVENTS, with(destination, "event.stage", "received", "event.outcome",
+                "success")), 1);
+        Assert.assertEquals(counter(BYTES, with(destination, "direction", "inbound")), 4);
+        Assert.assertEquals(gauge(INPROGRESS, with(destination, "inprogress.kind", "inflight")), 1.0);
+        Assert.assertEquals(observer.inflight(), 1);
+
+        observer.settled(delivery, null);
+        observer.settled(delivery, null);
+        observer.autoSettled(delivery, MqttObservabilityConstants.NONE);
+
+        Assert.assertEquals(counter(EVENTS, with(destination, "event.stage", "settled", "event.outcome", "accepted",
+                "handler.name", "onMessage")), 1);
+        Assert.assertEquals(gauge(INPROGRESS, with(destination, "inprogress.kind", "inflight")), 0.0);
+        Assert.assertEquals(observer.inflight(), 0);
+    }
+
+    @Test
+    public void testQosZeroDeliveryIsSettledOnArrival() {
+        MqttEventObserver observer = listener();
+        MqttDelivery delivery = observer.received(message(0, "x"), "events");
+
+        Assert.assertTrue(delivery.isFinished());
+        Assert.assertFalse(delivery.isTracked());
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "accepted")), 1);
+        Assert.assertEquals(observer.inflight(), 0);
+
+        // A later complete through the Caller is not counted again
+        observer.settled(delivery, null);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled")), 1);
+    }
+
+    @Test
+    public void testFailedAcknowledgementIsReleased() {
+        MqttEventObserver observer = listener();
+        observer.linkState(true);
+        MqttDelivery delivery = observer.received(message(1, "x"), "events");
+
+        observer.settled(delivery, new MqttException(MqttClientException.REASON_CODE_CLIENT_NOT_CONNECTED));
+
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released",
+                "event.outcome_reason", "ack_failed")), 1);
+        Assert.assertEquals(observer.inflight(), 0);
+        Assert.assertEquals(gauge(LINKS, Map.of("type", "listener")), 0.0);
+    }
+
+    @Test
+    public void testCloseReleasesUnsettledDeliveriesOnce() {
+        MqttEventObserver observer = listener();
+        observer.linkState(true);
+        MqttDelivery first = observer.received(message(1, "a"), "events");
+        observer.received(message(2, "b"), "events");
+
+        observer.closed();
+        observer.closed();
+        // A Caller settling after the stop is not counted again
+        observer.settled(first, null);
+
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released")), 2);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "accepted")), 0);
+        Assert.assertEquals(gauge(INPROGRESS, Map.of("inprogress.kind", "inflight")), 0.0);
+        Assert.assertEquals(gauge(LINKS, Map.of("type", "listener")), 0.0);
+
+        // A message arriving after the stop is counted but not tracked
+        MqttDelivery late = observer.received(message(1, "c"), "events");
+        Assert.assertFalse(late.isTracked());
+        observer.settled(late, null);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "accepted")), 1);
+    }
+
+    @Test
+    public void testUntrackedDeliveriesAreStillCounted() {
+        MqttEventObserver observer = listener();
+        List<MqttDelivery> deliveries = new ArrayList<>();
+        for (int i = 0; i <= MqttObservabilityConstants.MAX_TRACKED_MESSAGES; i++) {
+            deliveries.add(observer.received(message(1, "x"), "events"));
+        }
+        MqttDelivery untracked = deliveries.get(deliveries.size() - 1);
+        Assert.assertFalse(untracked.isTracked());
+        Assert.assertEquals(observer.inflight(), MqttObservabilityConstants.MAX_TRACKED_MESSAGES);
+
+        observer.settled(untracked, null);
+
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "accepted")), 1);
+        Assert.assertEquals(observer.inflight(), MqttObservabilityConstants.MAX_TRACKED_MESSAGES);
+        Assert.assertEquals(gauge(INPROGRESS, Map.of("inprogress.kind", "inflight")),
+                (double) MqttObservabilityConstants.MAX_TRACKED_MESSAGES);
+    }
+
+    @Test
+    public void testStopReleasesDeliveriesPastTheTrackingLimit() {
+        MqttEventObserver observer = listener();
+        List<MqttDelivery> deliveries = new ArrayList<>();
+        for (int i = 0; i < MqttObservabilityConstants.MAX_TRACKED_MESSAGES + 3; i++) {
+            deliveries.add(observer.received(message(1, "x"), "events"));
+        }
+        MqttDelivery overflow = deliveries.get(deliveries.size() - 1);
+        Assert.assertTrue(overflow.isOverflow());
+        // One past the limit is settled before the stop, the other two are released by it
+        observer.settled(deliveries.get(deliveries.size() - 2), null);
+
+        observer.closed();
+        observer.settled(overflow, null);
+
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released",
+                "destination.template", "events")), MqttObservabilityConstants.MAX_TRACKED_MESSAGES + 2);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "accepted")), 1);
+        Assert.assertEquals(gauge(INPROGRESS, Map.of("inprogress.kind", "inflight")), 0.0);
+    }
+
+    @Test
+    public void testMessageWithoutHandlerIsSkippedAndLeavesTheInFlightCount() {
+        MqttEventObserver observer = listener();
+        MqttDelivery delivery = observer.received(message(1, "x"), "events");
+
+        observer.skipped(delivery, MqttObservabilityConstants.REASON_NO_HANDLER_MATCHED);
+        observer.autoSettled(delivery, MqttObservabilityConstants.NONE);
+        observer.closed();
+
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "received", "event.outcome", "skipped",
+                "event.outcome_reason", "no_handler_matched")), 1);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled")), 0);
+        Assert.assertEquals(observer.inflight(), 0);
+        Assert.assertEquals(gauge(INPROGRESS, Map.of("inprogress.kind", "inflight")), 0.0);
+    }
+
+    @Test
+    public void testDestinationsAreTheMatchingTopicFilters() {
+        MqttEventObserver observer = listener();
+        observer.subscribed(subscriptions("$share/workers/orders/#", "sensors/+/temp", "sensors/+/temp"));
+
+        Assert.assertEquals(observer.destinationOf("orders/eu/1"), "orders/#");
+        Assert.assertEquals(observer.consumerGroupOf("orders/eu/1"), "workers");
+        Assert.assertEquals(observer.destinationOf("sensors/7/temp"), "sensors/+/temp");
+        Assert.assertEquals(observer.consumerGroupOf("sensors/7/temp"), "none");
+        Assert.assertEquals(observer.destinationOf("other"), "other");
+        Assert.assertEquals(observer.destinationOf(null), "none");
+        Assert.assertEquals(observer.subscribedDestinations(), "orders/#,sensors/+/temp");
+        Assert.assertEquals(listener().subscribedDestinations(), "none");
+
+        observer.received(message(1, "x"), "orders/eu/1");
+        Assert.assertEquals(counter(EVENTS, Map.of("destination.template", "orders/#", "consumer.group", "workers",
+                "event.stage", "received")), 1);
+    }
+
+    @Test
+    public void testSharedSubscriptionParsing() {
+        Assert.assertEquals(MqttEventObserver.Subscription.parse("$share/g/a/b"),
+                new MqttEventObserver.Subscription("a/b", "g"));
+        Assert.assertEquals(MqttEventObserver.Subscription.parse("$share/g/"),
+                new MqttEventObserver.Subscription("$share/g/", "none"));
+        Assert.assertEquals(MqttEventObserver.Subscription.parse("$share//a"),
+                new MqttEventObserver.Subscription("$share//a", "none"));
+        Assert.assertFalse(new MqttEventObserver.Subscription("a/#/b", "none").matches("a/x/b"));
+    }
+
+    @Test
+    public void testClientMessagesAreSettledOnArrivalAndBufferedUntilTaken() {
+        MqttEventObserver observer = client();
+        observer.subscribed(subscriptions("replies/#"));
+
+        observer.clientReceived(message(1, "abc"), "replies/1");
+        observer.clientReceived(message(1, "def"), "replies/2");
+
+        Map<String, String> destination = Map.of("destination.template", "replies/#", "type", "client");
+        Assert.assertEquals(counter(EVENTS, with(destination, "event.stage", "received", "handler.name", "none")), 2);
+        Assert.assertEquals(counter(EVENTS, with(destination, "event.stage", "settled", "event.outcome",
+                "accepted")), 2);
+        Assert.assertEquals(counter(BYTES, with(destination, "direction", "inbound")), 6);
+        Assert.assertEquals(gauge(INPROGRESS, with(destination, "inprogress.kind", "buffered")), 2.0);
+
+        observer.unbuffered("replies/1");
+        Assert.assertEquals(observer.buffered(), 1);
+        Assert.assertEquals(gauge(INPROGRESS, with(destination, "inprogress.kind", "buffered")), 1.0);
+
+        observer.closed();
+        observer.unbuffered("replies/2");
+        observer.clientReceived(message(1, "ghi"), "replies/3");
+        Assert.assertEquals(observer.buffered(), 0);
+        Assert.assertEquals(gauge(INPROGRESS, with(destination, "inprogress.kind", "buffered")), 0.0);
+    }
+
+    @Test
+    public void testUnbufferedNeverGoesBelowZero() {
+        MqttEventObserver observer = client();
+        observer.unbuffered("never-received");
+        observer.clientReceived(message(1, "x"), "a");
+        observer.unbuffered("a");
+        observer.unbuffered("a");
+        Assert.assertEquals(observer.buffered(), 0);
+        Assert.assertEquals(gauge(INPROGRESS, Map.of("inprogress.kind", "buffered")), 0.0);
+    }
+
+    @Test
+    public void testPublishOutcomes() {
+        MqttEventObserver observer = client();
+        observer.published("orders/1", true, 12);
+        observer.published("orders/1", false, 12);
+
+        Map<String, String> destination = Map.of("destination.template", "orders/1", "consumer.group", "none");
+        Assert.assertEquals(counter(EVENTS, with(destination, "event.stage", "published", "event.outcome",
+                "success")), 1);
+        Assert.assertEquals(counter(EVENTS, with(destination, "event.stage", "published", "event.outcome",
+                "failure")), 1);
+        Assert.assertEquals(counter(BYTES, Map.of("direction", "outbound")), 12);
+    }
+
+    @Test
+    public void testEveryEventSeriesHasTheSameTags() {
+        MqttEventObserver observer = listener();
+        observer.subscribed(subscriptions("$share/g/a/#"));
+        observer.published("a/1", true, 1);
+        MqttDelivery delivery = observer.received(message(1, "x"), "a/1");
+        observer.skipped(delivery, MqttObservabilityConstants.REASON_NO_HANDLER_MATCHED);
+        observer.settled(delivery, null);
+        observer.received(message(0, "y"), "a/2");
+
+        List<Metric> series = metrics(EVENTS, Map.of());
+        Assert.assertFalse(series.isEmpty());
+        for (Metric metric : series) {
+            Map<String, String> tags = tagsOf(metric);
+            Assert.assertEquals(tags.keySet(), EVENT_TOTAL_TAGS);
+            Assert.assertEquals(tags.get("module"), "mqtt");
+            Assert.assertEquals(tags.get("protocol"), "mqtt");
+            Assert.assertEquals(tags.get("server.address"), "localhost");
+            Assert.assertEquals(tags.get("server.port"), "1883");
+            Assert.assertEquals(tags.get("destination.kind"), "topic");
+            Assert.assertEquals(tags.get("destination.partition"), "none");
+            Assert.assertEquals(tags.get("event.type"), "message");
+            Assert.assertEquals(tags.get("event.backfill"), "none");
+        }
+        for (Metric metric : metrics(INPROGRESS, Map.of())) {
+            Assert.assertEquals(tagsOf(metric).keySet(), Set.of("module", "protocol", "type", "server.address",
+                    "server.port", "destination.template", "destination.kind", "consumer.group",
+                    "destination.partition", "inprogress.kind"));
+        }
+        for (Metric metric : metrics(BYTES, Map.of())) {
+            Assert.assertEquals(tagsOf(metric).keySet(), Set.of("module", "protocol", "type", "server.address",
+                    "server.port", "destination.template", "destination.kind", "direction"));
+        }
+    }
+
+    @Test
+    public void testLinkStateTransitions() {
+        MqttEventObserver observer = listener();
+        Map<String, String> link = Map.of("type", "listener", "link.kind", "connection",
+                "destination.template", "none");
+
+        observer.linkState(true);
+        observer.linkState(true);
+        Assert.assertEquals(gauge(LINKS, link), 1.0);
+
+        observer.failed(new IllegalStateException("not about the link"));
+        Assert.assertEquals(gauge(LINKS, link), 1.0);
+
+        observer.failed(new MqttException(MqttClientException.REASON_CODE_CONNECTION_LOST));
+        observer.linkState(false);
+        Assert.assertEquals(gauge(LINKS, link), 0.0);
+
+        observer.linkState(true);
+        Assert.assertEquals(gauge(LINKS, link), 1.0);
+
+        observer.closed();
+        observer.linkState(true);
+        Assert.assertEquals(gauge(LINKS, link), 0.0);
+    }
+
+    @Test
+    public void testCloseBeforeTheLinkWasUp() {
+        MqttEventObserver observer = listener();
+        observer.closed();
+        Assert.assertEquals(gauge(LINKS, Map.of("type", "listener")), 0.0);
+    }
+
+    @Test
+    public void testConnectionErrors() {
+        Assert.assertTrue(MqttEventObserver.isConnectionError(
+                new MqttException(MqttClientException.REASON_CODE_CLIENT_NOT_CONNECTED)));
+        Assert.assertTrue(MqttEventObserver.isConnectionError(
+                new MqttException(MqttClientException.REASON_CODE_SERVER_CONNECT_ERROR)));
+        Assert.assertTrue(MqttEventObserver.isConnectionError(new MqttException(136)));
+        Assert.assertTrue(MqttEventObserver.isConnectionError(new RuntimeException(new IOException("reset"))));
+        Assert.assertFalse(MqttEventObserver.isConnectionError(new MqttException(135)));
+        Assert.assertFalse(MqttEventObserver.isConnectionError(new RuntimeException("other")));
+        Assert.assertFalse(MqttEventObserver.isConnectionError(null));
+    }
+
+    @Test
+    public void testErrorTypes() {
+        Assert.assertEquals(MqttEventObserver.errorType(null), "none");
+        Assert.assertEquals(MqttEventObserver.errorType(new IOException("x")), "IOException");
+        Assert.assertEquals(MqttEventObserver.errorType(new RuntimeException() { }), "_OTHER");
+    }
+
+    @Test
+    public void testSizeOfMessages() {
+        Assert.assertEquals(MqttEventObserver.sizeOf(message(1, "four")), 4);
+        Assert.assertEquals(MqttEventObserver.sizeOf(new MqttMessage()), 0);
+        Assert.assertEquals(MqttEventObserver.sizeOf(null), 0);
+    }
+
+    private static MqttEventObserver listener() {
+        return new MqttEventObserver(true, MqttObservabilityConstants.TYPE_LISTENER, "tcp://localhost:1883");
+    }
+
+    private static MqttEventObserver client() {
+        return new MqttEventObserver(true, MqttObservabilityConstants.TYPE_CLIENT, "tcp://localhost:1883");
+    }
+
+    static MqttMessage message(int qos, String payload) {
+        MqttMessage message = new MqttMessage(payload.getBytes(StandardCharsets.UTF_8));
+        message.setQos(qos);
+        // As the connector's messages and the MQTT client's received messages have
+        message.setProperties(new MqttProperties());
+        return message;
+    }
+
+    static BArray subscriptions(String... topics) {
+        BArray array = ValueCreator.createArrayValue(TypeCreator.createArrayType(PredefinedTypes.TYPE_ANY));
+        for (String topic : topics) {
+            BMap<BString, Object> subscription = ValueCreator.createMapValue();
+            subscription.put(MqttConstants.TOPIC, StringUtils.fromString(topic));
+            array.append(subscription);
+        }
+        return array;
+    }
+
+    private static Map<String, String> with(Map<String, String> base, String... keyValues) {
+        Map<String, String> tags = new java.util.HashMap<>(base);
+        for (int i = 0; i < keyValues.length; i += 2) {
+            tags.put(keyValues[i], keyValues[i + 1]);
+        }
+        return tags;
+    }
+}

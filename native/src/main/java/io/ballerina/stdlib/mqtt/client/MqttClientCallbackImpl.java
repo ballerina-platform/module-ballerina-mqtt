@@ -20,6 +20,8 @@ package io.ballerina.stdlib.mqtt.client;
 
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BString;
+import io.ballerina.stdlib.mqtt.observability.MqttEventObserver;
+import io.ballerina.stdlib.mqtt.observability.MqttTracingUtil;
 import org.eclipse.paho.mqttv5.client.IMqttToken;
 import org.eclipse.paho.mqttv5.client.MqttCallback;
 import org.eclipse.paho.mqttv5.client.MqttDisconnectResponse;
@@ -39,20 +41,31 @@ public class MqttClientCallbackImpl implements MqttCallback {
 
     private final LinkedBlockingQueue blockingQueue;
     private final LinkedBlockingQueue deliveryTokenQueue;
+    private final MqttEventObserver observer;
 
-    public MqttClientCallbackImpl(LinkedBlockingQueue blockingQueue, LinkedBlockingQueue deliveryTokenQueue) {
+    public MqttClientCallbackImpl(LinkedBlockingQueue blockingQueue, LinkedBlockingQueue deliveryTokenQueue,
+                                  MqttEventObserver observer) {
         this.blockingQueue = blockingQueue;
         this.deliveryTokenQueue = deliveryTokenQueue;
+        this.observer = observer;
     }
 
-    public void disconnected(MqttDisconnectResponse disconnectResponse) {}
+    public void disconnected(MqttDisconnectResponse disconnectResponse) {
+        observer.linkState(false);
+    }
 
     @Override
-    public void mqttErrorOccurred(MqttException exception) {}
+    public void mqttErrorOccurred(MqttException exception) {
+        observer.failed(exception);
+    }
 
     @Override
     public void messageArrived(String topic, MqttMessage message) throws Exception {
         BMap<BString, Object> bMqttMessage = getBMqttMessage(message, topic);
+        MqttTracingUtil.rememberMessage(bMqttMessage, message, topic);
+        // Counted before it is queued, so a stream that takes it at once never finds the buffered count at zero
+        observer.clientReceived(message, topic);
+        observer.linkState(true);
         blockingQueue.put(bMqttMessage);
     }
 
@@ -67,7 +80,9 @@ public class MqttClientCallbackImpl implements MqttCallback {
     }
 
     @Override
-    public void connectComplete(boolean reconnect, String serverURI) {}
+    public void connectComplete(boolean reconnect, String serverURI) {
+        observer.linkState(true);
+    }
 
     @Override
     public void authPacketArrived(int reasonCode, MqttProperties properties) {}

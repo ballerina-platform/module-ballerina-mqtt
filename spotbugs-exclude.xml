@@ -34,6 +34,12 @@
         <Bug pattern="EI_EXPOSE_REP2" />
     </Match>
     <Match>
+        <!-- A service call now runs on its own thread; what it throws is thrown again on the MQTT client's thread,
+             as it was when the service was called there -->
+        <Class name="io.ballerina.stdlib.mqtt.listener.MqttListenerCallbackImpl" />
+        <Bug pattern="THROWS_METHOD_THROWS_RUNTIMEEXCEPTION" />
+    </Match>
+    <Match>
         <Class name="io.ballerina.stdlib.mqtt.compiler.MqttFunctionValidator" />
         <Bug pattern="EI_EXPOSE_REP2" />
     </Match>

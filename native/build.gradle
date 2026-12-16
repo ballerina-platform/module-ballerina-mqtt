@@ -14,7 +14,28 @@ dependencies {
     implementation group: 'org.eclipse.paho', name: 'org.eclipse.paho.mqttv5.client', version:"${pahoMqtt5Version}"
     implementation group: 'org.bouncycastle', name: 'bcpkix-jdk18on', version:"${bouncycastleVersion}"
     implementation group: 'org.bouncycastle', name: 'bcutil-jdk18on', version: "${bouncycastleVersion}"
+    compileOnly group: 'io.opentelemetry', name: 'opentelemetry-api', version: "${openTelemetryVersion}"
+    testImplementation group: 'org.testng', name: 'testng', version: "${testngVersion}"
+    testImplementation group: 'io.opentelemetry', name: 'opentelemetry-api', version: "${openTelemetryVersion}"
 }
+
+test {
+    useTestNG()
+    testLogging {
+        showStackTraces = true
+        events "failed"
+        exceptionFormat "full"
+    }
+}
+
+jacocoTestReport {
+    dependsOn test
+    reports {
+        xml.required = true
+    }
+}
+
+test.finalizedBy jacocoTestReport
 
 def excludePattern = '**/module-info.java'
 tasks.withType(Checkstyle) {
@@ -28,6 +49,7 @@ checkstyle {
 }
 
 checkstyleMain.dependsOn(":checkstyle:downloadCheckstyleRuleFiles")
+checkstyleTest.dependsOn(":checkstyle:downloadCheckstyleRuleFiles")
 
 spotbugsMain {
     def classLoader = plugins["com.github.spotbugs"].class.classLoader
@@ -37,8 +59,8 @@ spotbugsMain {
     reportLevel = SpotBugsConfidence.LOW
     reportsDir = layout.buildDirectory.dir("reports/spotbugs")
     reports {
-        html.enabled true
-        text.enabled = true
+        html.required = true
+        text.required = true
     }
     def excludeFile = file("${rootDir}/spotbugs-exclude.xml")
     if(excludeFile.exists()) {
