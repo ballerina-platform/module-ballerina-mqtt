@@ -31,6 +31,8 @@ const OBS_CLIENT_FILTER = "mqtt/observability/client/#";
 const OBS_CLIENT_TOPIC = "mqtt/observability/client/replies";
 const OBS_FAILED_TOPIC = "mqtt/observability/failed";
 const OBS_SPAN_RECEIVE_TOPIC = "mqtt/observability/span-receive";
+const OBS_RESPOND_TOPIC = "mqtt/observability/respond";
+const OBS_RESPONSE_TOPIC = "mqtt/observability/response";
 // The attach point of the service below: a service declared with a string attach point is traced under that name
 const OBS_SERVICE_NAME = "mqtt-observability-auto";
 
@@ -48,6 +50,7 @@ final string[] & readonly EVENT_SCOPED_TAGS = ["event.id", "event.position", "ev
 isolated string[] obsAutoReceived = [];
 isolated string[] obsManualReceived = [];
 isolated int obsPanicsLeft = 0;
+isolated Caller[] obsKeptCallers = [];
 
 listener Listener obsAutoListener = new (NO_AUTH_ENDPOINT, uuid:createType1AsString(),
     {topic: OBS_AUTO_FILTER, qos: 1});
@@ -320,6 +323,120 @@ function testFailedPublishIsCounted() returns error? {
     test:assertEquals(counterValue(EVENT_TOTAL, publishTags, {"event.stage": "published", "event.outcome": "failure"})
         - failedBefore, 1);
     test:assertEquals(counterValue(EVENT_BYTES, publishTags, {"direction": "outbound"}), outboundBefore);
+}
+
+@test:Config {groups: ["observability"]}
+function testClientOperationsOnALostConnection() returns error? {
+    Client 'client = check new (NO_AUTH_ENDPOINT, uuid:createType1AsString());
+    float linksConnected = gaugeValue(EVENT_LINKS, {"type": "client", "link.kind": "connection"});
+    check 'client->disconnect();
+    test:assertEquals(gaugeValue(EVENT_LINKS, {"type": "client", "link.kind": "connection"}), linksConnected - 1.0);
+
+    // Each fails with an error
+    Error? subscribed = 'client->subscribe({topic: "mqtt/observability/never/+"});
+    test:assertTrue(subscribed is Error, "subscribing without a connection did not fail");
+    Error? disconnectedAgain = 'client->disconnect();
+    test:assertTrue(disconnectedAgain is Error, "disconnecting twice did not fail");
+    check 'client->close();
+    Error? reconnected = 'client->reconnect();
+    test:assertTrue(reconnected is Error, "reconnecting a closed client did not fail");
+    test:assertEquals(gaugeValue(EVENT_LINKS, {"type": "client", "link.kind": "connection"}), linksConnected - 1.0);
+}
+
+@test:Config {groups: ["observability"]}
+function testListenerOperationsOnALostConnection() returns error? {
+    Listener 'listener = check new (NO_AUTH_ENDPOINT, uuid:createType1AsString(),
+        {topic: "mqtt/observability/lost", qos: 1});
+    Service lostService = service object {
+        remote function onMessage(Message message) returns error? {
+            _ = check string:fromBytes(message.payload);
+        }
+    };
+    check 'listener.attach(lostService);
+    check 'listener.'start();
+
+    check 'listener.detach(lostService);
+    // Already disconnected: each of these fails with an error
+    test:assertTrue('listener.detach(lostService) is Error);
+    test:assertTrue('listener.'start() is Error);
+    check 'listener.immediateStop();
+}
+
+@test:Config {groups: ["observability"]}
+function testFailedRespondIsCounted() returns error? {
+    Listener 'listener = check new (NO_AUTH_ENDPOINT, uuid:createType1AsString(),
+        {topic: OBS_RESPOND_TOPIC, qos: 1});
+    Service respondService = service object {
+        remote function onMessage(Message message, Caller caller) returns error? {
+            lock {
+                obsKeptCallers.push(caller);
+            }
+            _ = check string:fromBytes(message.payload);
+        }
+    };
+    check 'listener.attach(respondService);
+    check 'listener.'start();
+    Client 'client = check new (NO_AUTH_ENDPOINT, uuid:createType1AsString());
+    _ = check 'client->publish(OBS_RESPOND_TOPIC, {payload: "request".toBytes(),
+        properties: {responseTopic: OBS_RESPONSE_TOPIC}});
+    check waitUntil(() => keptCallerCount() == 1, "the request did not reach the service");
+    check 'listener.gracefulStop();
+
+    map<string> failedTags = {"type": "listener", "destination.template": OBS_RESPONSE_TOPIC,
+        "event.stage": "published", "event.outcome": "failure"};
+    int failedBefore = counterValue(EVENT_TOTAL, failedTags);
+    Caller kept;
+    lock {
+        kept = obsKeptCallers[0];
+    }
+    // The reply is sent on a separate thread, so the call itself succeeds and the failure shows in the metric
+    check kept->respond({payload: "too late".toBytes()});
+    check waitUntil(() => counterValue(EVENT_TOTAL, failedTags) - failedBefore == 1,
+        "a reply that could not be sent was not counted as a failed publish");
+    check 'client->disconnect();
+    check 'client->close();
+}
+
+@test:Config {groups: ["observability"]}
+function testSessionTakeoverTakesTheLinkDown() returns error? {
+    string listenerId = "obs-takeover-listener-" + uuid:createType1AsString();
+    Listener 'listener = check new (NO_AUTH_ENDPOINT, listenerId, {topic: "mqtt/observability/takeover", qos: 1});
+    Service takeoverService = service object {
+        remote function onMessage(Message message) returns error? {
+            _ = check string:fromBytes(message.payload);
+        }
+    };
+    check 'listener.attach(takeoverService);
+    check 'listener.'start();
+    float listenerLinks = gaugeValue(EVENT_LINKS, {"type": "listener", "link.kind": "connection"});
+
+    // A second connection with the same client id takes the session over: the broker disconnects the listener
+    Client takeover = check new (NO_AUTH_ENDPOINT, listenerId);
+    check waitUntil(() => gaugeValue(EVENT_LINKS, {"type": "listener", "link.kind": "connection"})
+        == listenerLinks - 1.0, "the listener's link did not go down when its session was taken over");
+
+    // The same for a client
+    string clientId = "obs-takeover-client-" + uuid:createType1AsString();
+    Client first = check new (NO_AUTH_ENDPOINT, clientId);
+    float clientLinks = gaugeValue(EVENT_LINKS, {"type": "client", "link.kind": "connection"});
+    Client second = check new (NO_AUTH_ENDPOINT, clientId);
+    check waitUntil(() => gaugeValue(EVENT_LINKS, {"type": "client", "link.kind": "connection"}) == clientLinks,
+        "the first client's link did not go down when its session was taken over");
+
+    check takeover->disconnect();
+    check takeover->close();
+    check second->disconnect();
+    check second->close();
+    check first->close();
+    // The listener lost its session, so its stop may fail; it only has to release its resources
+    Error? stopped = 'listener.immediateStop();
+    test:assertTrue(stopped is () || stopped.message().length() > 0);
+}
+
+isolated function keptCallerCount() returns int {
+    lock {
+        return obsKeptCallers.length();
+    }
 }
 
 @test:Config {groups: ["observability-spans"]}

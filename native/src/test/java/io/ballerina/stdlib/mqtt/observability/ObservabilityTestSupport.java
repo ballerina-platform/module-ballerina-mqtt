@@ -62,6 +62,31 @@ public final class ObservabilityTestSupport {
 
     private static boolean registryInstalled;
     private static final List<RecordedSpan> SPANS = new ArrayList<>();
+    // Failures to inject, so tests can show observability failures never reach messaging
+    private static volatile boolean failingRegistry;
+    private static volatile boolean failingSpans;
+    private static volatile boolean linksUnsupported;
+
+    /**
+     * Makes the metric registry throw when it creates a new series.
+     */
+    public static void failRegistry(boolean fail) {
+        failingRegistry = fail;
+    }
+
+    /**
+     * Makes spans throw when an attribute is set on them or they end.
+     */
+    public static void failSpans(boolean fail) {
+        failingSpans = fail;
+    }
+
+    /**
+     * Makes spans throw {@code NoSuchMethodError} on {@code addLink}, as a runtime without span links does.
+     */
+    public static void unsupportLinks(boolean unsupported) {
+        linksUnsupported = unsupported;
+    }
     private static final AtomicLong SPAN_IDS = new AtomicLong(1);
 
     private ObservabilityTestSupport() {
@@ -258,12 +283,19 @@ public final class ObservabilityTestSupport {
         return stub(Span.class, (span, method, args) -> switch (method.getName()) {
             case "getSpanContext" -> recorded.context;
             case "setAttribute" -> {
+                if (failingSpans) {
+                    throw new IllegalStateException("The span rejected an attribute");
+                }
                 if (args.length == 2 && args[0] instanceof String key) {
                     recorded.attributes.put(key, String.valueOf(args[1]));
                 }
                 yield span;
             }
             case "addLink" -> {
+                if (linksUnsupported) {
+                    // What a runtime without span links throws
+                    throw new NoSuchMethodError("addLink");
+                }
                 recorded.links.add((SpanContext) args[0]);
                 if (args.length > 1 && args[1] instanceof Attributes attributes) {
                     Map<String, String> linkAttributes = new HashMap<>();
@@ -273,6 +305,9 @@ public final class ObservabilityTestSupport {
                 yield span;
             }
             case "end" -> {
+                if (failingSpans) {
+                    throw new IllegalStateException("The span could not end");
+                }
                 recorded.ended = true;
                 yield null;
             }
@@ -320,11 +355,17 @@ public final class ObservabilityTestSupport {
 
         @Override
         public Counter newCounter(MetricId metricId) {
+            if (failingRegistry) {
+                throw new IllegalStateException("The registry rejected a counter");
+            }
             return new RecordingCounter(metricId);
         }
 
         @Override
         public Gauge newGauge(MetricId metricId, StatisticConfig... statisticConfigs) {
+            if (failingRegistry) {
+                throw new IllegalStateException("The registry rejected a gauge");
+            }
             return new RecordingGauge(metricId, statisticConfigs);
         }
 

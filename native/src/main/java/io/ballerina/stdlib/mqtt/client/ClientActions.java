@@ -128,7 +128,9 @@ public final class ClientActions {
     }
 
     public static Object externPublish(Environment env, BObject clientObject, BString topic, BMap message) {
-        MqttClient publisher = (MqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
+        // Always a TokenReturningMqttClient: externInit creates it
+        TokenReturningMqttClient publisher =
+                (TokenReturningMqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
         MqttMessage mqttMessage = generateMqttMessage(message);
         MqttEventObserver observer = MqttEventObserver.of(clientObject);
         ObserverContext observerContext = MqttTracingUtil.startCall(env, observer, topic.getValue());
@@ -138,13 +140,8 @@ public final class ClientActions {
                 // A refusal in the broker's acknowledgement (a reason code of 0x80 or more) is a failed publish,
                 // though the call itself succeeds. It is read from this publish's own token, not from the shared
                 // token queue below, which publishes running at the same time share.
-                boolean refused = false;
-                if (publisher instanceof TokenReturningMqttClient tokenReturningClient) {
-                    IMqttToken token = tokenReturningClient.publishAndReturnToken(topic.getValue(), mqttMessage);
-                    refused = MqttEventObserver.isFailure(token.getReasonCodes());
-                } else {
-                    publisher.publish(topic.getValue(), mqttMessage);
-                }
+                IMqttToken token = publisher.publishAndReturnToken(topic.getValue(), mqttMessage);
+                boolean refused = MqttEventObserver.isFailure(token.getReasonCodes());
                 LinkedBlockingQueue deliveryTokenQueue = (LinkedBlockingQueue) clientObject
                         .getNativeData(DELIVERY_TOKEN_QUEUE);
                 Object deliveryToken = deliveryTokenQueue.take();
