@@ -33,6 +33,9 @@ public final class MqttDelivery {
     private volatile boolean tracked;
     // Whether the message arrived past the tracking limit; such messages are only counted, so a stop can release them
     private volatile boolean overflow;
+    // The connection it arrived on, counted by how many times the link came up: a lost connection releases only the
+    // messages that arrived on it, not those of a reconnect that followed
+    private volatile long connection;
 
     MqttDelivery(String destination, String consumerGroup) {
         this.destination = destination;
@@ -61,6 +64,14 @@ public final class MqttDelivery {
 
     void setOverflow(boolean overflow) {
         this.overflow = overflow;
+    }
+
+    long getConnection() {
+        return connection;
+    }
+
+    void setConnection(long connection) {
+        this.connection = connection;
     }
 
     /**

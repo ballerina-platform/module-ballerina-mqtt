@@ -183,12 +183,13 @@ public final class ClientActions {
         MqttTracingUtil.startCall(env, observer, null);
         ((ArrayList<ExecutorService>) clientObject.getNativeData(CLIENT_EXECUTOR_SERVICES))
                 .forEach(ExecutorService::shutdown);
+        long connection = observer.connectionGeneration();
         try {
             publisher.close();
         } catch (MqttException e) {
             // Close refuses a client that is still connected, which keeps working, so the observer keeps observing
             // it; it is retired only when the error says no connection is left
-            observer.stopFailed(e);
+            observer.stopFailed(e, connection);
             return MqttUtils.createMqttError(e);
         }
         observer.closed();

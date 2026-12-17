@@ -88,7 +88,9 @@ public final class MqttEventObserver {
     private boolean closed = false;
     // Counts of unsettled messages that arrived past the tracking limit, per topic filter and group, guarded by
     // trackingLock: a stop releases them too
-    private final Map<Subscription, Long> overflowUnsettled = new HashMap<>();
+    private final Map<OverflowKey, Long> overflowUnsettled = new HashMap<>();
+    // How many times the link came up, guarded by this observer's monitor: the connection a delivery arrived on
+    private long connectionGeneration = 0;
 
     MqttEventObserver(boolean enabled, String type, String serverUri) {
         this.enabled = enabled;
@@ -334,6 +336,7 @@ public final class MqttEventObserver {
         try {
             Subscription subscription = subscriptionOf(topic);
             delivery = new MqttDelivery(subscription.filter(), subscription.group());
+            delivery.setConnection(connectionGeneration());
             MqttMetricsUtil.reportEventStage(eventContext(delivery.getDestination(), delivery.getConsumerGroup()),
                     MqttObservabilityConstants.STAGE_RECEIVED, MqttObservabilityConstants.OUTCOME_SUCCESS, NONE,
                     NONE, 1);
@@ -358,7 +361,7 @@ public final class MqttEventObserver {
             }
             if (unsettled.size() >= MqttObservabilityConstants.MAX_TRACKED_MESSAGES) {
                 delivery.setOverflow(true);
-                overflowUnsettled.merge(subscriptionOf(delivery), 1L, Long::sum);
+                overflowUnsettled.merge(overflowKeyOf(delivery), 1L, Long::sum);
                 return;
             }
             unsettled.add(delivery);
@@ -430,16 +433,17 @@ public final class MqttEventObserver {
     private boolean untrack(MqttDelivery delivery) {
         if (delivery.isOverflow()) {
             synchronized (trackingLock) {
-                // Nothing to take out when a stop or a lost connection already released it
-                Subscription subscription = subscriptionOf(delivery);
-                Long count = overflowUnsettled.get(subscription);
+                // Nothing to take out when a stop or a lost connection already released it. The count is kept per
+                // connection, so a delivery from a connection already released never takes a later one's count.
+                OverflowKey key = overflowKeyOf(delivery);
+                Long count = overflowUnsettled.get(key);
                 if (closed || count == null) {
                     return false;
                 }
                 if (count > 1) {
-                    overflowUnsettled.put(subscription, count - 1);
+                    overflowUnsettled.put(key, count - 1);
                 } else {
-                    overflowUnsettled.remove(subscription);
+                    overflowUnsettled.remove(key);
                 }
             }
         } else if (delivery.isTracked() && unsettled.remove(delivery)) {
@@ -532,7 +536,7 @@ public final class MqttEventObserver {
                     return;
                 }
                 closed = true;
-                unsettledNow = takeUnsettled();
+                unsettledNow = takeUnsettled(Long.MAX_VALUE);
                 buffered.forEach((subscription, count) -> discarded.put(subscription, count.getAndSet(0)));
             }
             reportReleased(unsettledNow);
@@ -553,35 +557,70 @@ public final class MqttEventObserver {
      * can no longer be acknowledged, so they are released; the observer keeps observing, so a reconnect brings the
      * link back up and new deliveries are tracked.
      */
-    private void connectionGone() {
+    private void connectionGone(long connection) {
         try {
             Unsettled unsettledNow;
             synchronized (trackingLock) {
-                unsettledNow = takeUnsettled();
+                unsettledNow = takeUnsettled(connection);
             }
             reportReleased(unsettledNow);
-            linkState(false);
+            linkDownUnlessReconnectedSince(connection);
         } catch (Throwable t) {
             LOGGER.log(Level.FINE, "Failed to record a lost MQTT connection", t);
         }
     }
 
-    // Called with trackingLock held. Whoever removes a delivery owns its in-flight decrement: a settlement that
-    // finished it but has not removed it yet counts its own outcome, and then finds nothing to remove.
-    private Unsettled takeUnsettled() {
+    // A reconnect that completed after the stop began is not overwritten by the stale link-down
+    private synchronized void linkDownUnlessReconnectedSince(long connection) {
+        if (connectionGeneration == connection) {
+            linkState(false);
+        }
+    }
+
+    /**
+     * Returns the connection the link is on now, counted by how many times it came up. A stop reads it before it
+     * calls the MQTT client and passes it to {@link #stopFailed}.
+     */
+    public synchronized long connectionGeneration() {
+        return connectionGeneration;
+    }
+
+    // Called with trackingLock held. Takes out the unsettled deliveries that arrived on the given connection or an
+    // earlier one. Whoever removes a delivery owns its in-flight decrement: a settlement that finished it but has
+    // not removed it yet counts its own outcome, and then finds nothing to remove.
+    private Unsettled takeUnsettled(long upToConnection) {
         List<MqttDelivery> removed = new ArrayList<>();
         List<MqttDelivery> released = new ArrayList<>();
         for (MqttDelivery delivery : unsettled) {
-            if (unsettled.remove(delivery)) {
+            if (delivery.getConnection() <= upToConnection && unsettled.remove(delivery)) {
                 removed.add(delivery);
                 if (delivery.finish()) {
                     released.add(delivery);
                 }
             }
         }
-        Map<Subscription, Long> overflow = new HashMap<>(overflowUnsettled);
-        overflowUnsettled.clear();
+        Map<Subscription, Long> overflow = new HashMap<>();
+        overflowUnsettled.entrySet().removeIf(entry -> {
+            if (entry.getKey().connection() > upToConnection) {
+                return false;
+            }
+            overflow.merge(entry.getKey().subscription(), entry.getValue(), Long::sum);
+            return true;
+        });
         return new Unsettled(removed, released, overflow);
+    }
+
+    private static OverflowKey overflowKeyOf(MqttDelivery delivery) {
+        return new OverflowKey(subscriptionOf(delivery), delivery.getConnection());
+    }
+
+    /**
+     * What the count of unsettled deliveries past the tracking limit is kept by.
+     *
+     * @param subscription the topic filter and group they arrived through
+     * @param connection   the connection they arrived on
+     */
+    private record OverflowKey(Subscription subscription, long connection) {
     }
 
     private void reportReleased(Unsettled unsettledNow) {
@@ -640,8 +679,10 @@ public final class MqttEventObserver {
         }
         try {
             if (up && linkState != LinkState.UP) {
-                MqttMetricsUtil.reportLinksActive(context(), 1);
+                // A new connection, counted before anything that can fail
+                connectionGeneration++;
                 linkState = LinkState.UP;
+                MqttMetricsUtil.reportLinksActive(context(), 1);
             } else if (!up && linkState == LinkState.UP) {
                 MqttMetricsUtil.reportLinksActive(context(), -1);
                 linkState = LinkState.DOWN;
@@ -660,8 +701,11 @@ public final class MqttEventObserver {
      *     observer keeps observing, as automatic reconnect can still bring the connection back;</li>
      *     <li>otherwise the connection may still be usable, and only a connection error takes the link down.</li>
      * </ul>
+     *
+     * @param connection the {@link #connectionGeneration()} read before the stop called the MQTT client: only the
+     *                   messages of that connection are released, and a reconnect since keeps the link up
      */
-    public void stopFailed(Throwable error) {
+    public void stopFailed(Throwable error, long connection) {
         if (!enabled) {
             return;
         }
@@ -669,7 +713,7 @@ public final class MqttEventObserver {
         if (reasonCode == MqttClientException.REASON_CODE_CLIENT_CLOSED) {
             closed();
         } else if (reasonCode == MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED) {
-            connectionGone();
+            connectionGone(connection);
         } else {
             failed(error);
         }

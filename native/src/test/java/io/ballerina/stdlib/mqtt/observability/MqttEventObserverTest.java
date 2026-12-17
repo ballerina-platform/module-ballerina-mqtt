@@ -479,12 +479,12 @@ public class MqttEventObserverTest {
         MqttDelivery first = observer.received(message(1, "x"), "events");
 
         // A refused close of a connected client keeps observing it
-        observer.stopFailed(new MqttException(MqttClientException.REASON_CODE_CLIENT_CONNECTED));
+        stopFailed(observer, MqttClientException.REASON_CODE_CLIENT_CONNECTED);
         Assert.assertEquals(observer.inflight(), 1);
         Assert.assertEquals(gauge(LINKS, link), 1.0);
 
         // Already disconnected, with automatic reconnect possibly pending: released and down, but still observed
-        observer.stopFailed(new MqttException(MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED));
+        stopFailed(observer, MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED);
         Assert.assertEquals(observer.inflight(), 0);
         Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released")), 1);
         Assert.assertEquals(gauge(LINKS, link), 0.0);
@@ -500,13 +500,13 @@ public class MqttEventObserverTest {
         Assert.assertEquals(observer.inflight(), 1);
 
         // Already closed: nothing more can happen, so the observer is retired
-        observer.stopFailed(new MqttException(MqttClientException.REASON_CODE_CLIENT_CLOSED));
+        stopFailed(observer, MqttClientException.REASON_CODE_CLIENT_CLOSED);
         Assert.assertEquals(observer.inflight(), 0);
         Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released")), 2);
         observer.linkState(true);
         Assert.assertEquals(gauge(LINKS, link), 0.0);
 
-        MqttEventObserver.of(null).stopFailed(new IOException("ignored when observing nothing"));
+        MqttEventObserver.of(null).stopFailed(new IOException("ignored when observing nothing"), 0);
     }
 
     @Test
@@ -519,12 +519,71 @@ public class MqttEventObserverTest {
         MqttDelivery overflow = deliveries.get(deliveries.size() - 1);
         Assert.assertTrue(overflow.isOverflow());
 
-        observer.stopFailed(new MqttException(MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED));
+        stopFailed(observer, MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED);
         observer.settled(overflow, null);
 
         Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released")),
                 MqttObservabilityConstants.MAX_TRACKED_MESSAGES + 1);
         Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "accepted")), 0);
+    }
+
+    @Test
+    public void testReconnectDuringAFailedStopKeepsTheLinkAndItsDeliveries() {
+        MqttEventObserver observer = listener();
+        Map<String, String> link = Map.of("type", "listener");
+        observer.linkState(true);
+        MqttDelivery before = observer.received(message(1, "x"), "events");
+        // The stop reads the connection, then the connection drops and automatic reconnect completes before the
+        // MQTT client reports the stop failed
+        long connectionAtStop = observer.connectionGeneration();
+        observer.linkState(false);
+        observer.linkState(true);
+        MqttDelivery after = observer.received(message(1, "y"), "events");
+
+        observer.stopFailed(new MqttException(MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED),
+                connectionAtStop);
+
+        Assert.assertEquals(gauge(LINKS, link), 1.0, "the completed reconnect is not overwritten by a stale down");
+        Assert.assertTrue(before.isFinished(), "the delivery of the lost connection is released");
+        Assert.assertFalse(after.isFinished(), "the delivery of the new connection is still in flight");
+        Assert.assertEquals(observer.inflight(), 1);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released")), 1);
+    }
+
+    @Test
+    public void testDeliveriesPastTheTrackingLimitStaySeparateAcrossReconnects() {
+        MqttEventObserver observer = listener();
+        observer.linkState(true);
+        MqttDelivery oldOverflow = fillPastTheTrackingLimit(observer);
+        stopFailed(observer, MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED);
+
+        // After the reconnect, the new connection has its own delivery past the limit
+        observer.linkState(true);
+        MqttDelivery newOverflow = fillPastTheTrackingLimit(observer);
+        Assert.assertTrue(newOverflow.isOverflow());
+
+        // A late settlement from the old connection was already released and takes nothing from the new one
+        observer.settled(oldOverflow, null);
+        observer.closed();
+
+        int perConnection = MqttObservabilityConstants.MAX_TRACKED_MESSAGES + 1;
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released")),
+                2L * perConnection, "the stop releases the new connection's delivery past the limit too");
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "accepted")), 0);
+    }
+
+    private static MqttDelivery fillPastTheTrackingLimit(MqttEventObserver observer) {
+        MqttDelivery last = null;
+        for (int i = 0; i <= MqttObservabilityConstants.MAX_TRACKED_MESSAGES; i++) {
+            last = observer.received(message(1, "x"), "events");
+        }
+        Assert.assertNotNull(last);
+        Assert.assertTrue(last.isOverflow());
+        return last;
+    }
+
+    private static void stopFailed(MqttEventObserver observer, int reasonCode) {
+        observer.stopFailed(new MqttException(reasonCode), observer.connectionGeneration());
     }
 
     @Test

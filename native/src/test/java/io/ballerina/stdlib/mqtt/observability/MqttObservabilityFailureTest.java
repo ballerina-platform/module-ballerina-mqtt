@@ -102,7 +102,8 @@ public class MqttObservabilityFailureTest {
         listener.linkState(true);
         client.clientReceived(message(1, "x"), "replies/2", record("replies/2"));
         client.unbuffered(queued);
-        lostConnection.stopFailed(new MqttException(MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED));
+        lostConnection.stopFailed(new MqttException(MqttClientException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED),
+                lostConnection.connectionGeneration());
         listener.closed();
         BObject attached = ObservabilityTestSupport.nativeDataObject();
         MqttEventObserver.attachToListener(attached, StringUtils.fromString("tcp://broker"), null);

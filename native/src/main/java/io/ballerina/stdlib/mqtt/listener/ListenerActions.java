@@ -75,11 +75,12 @@ public final class ListenerActions {
 
     public static Object externDetach(BObject clientObject, BObject service) {
         MqttClient subscriber = (MqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
+        long connection = MqttEventObserver.of(clientObject).connectionGeneration();
         try {
             subscriber.disconnect();
         } catch (MqttException e) {
             // Retired only when no connection is left; otherwise the connection can still be up
-            MqttEventObserver.of(clientObject).stopFailed(e);
+            MqttEventObserver.of(clientObject).stopFailed(e, connection);
             return MqttUtils.createMqttError(e);
         }
         // The service is detached by disconnecting, so the messages it did not acknowledge go back to the broker
@@ -115,13 +116,14 @@ public final class ListenerActions {
     public static Object externGracefulStop(BObject clientObject) {
         MqttClient subscriber = (MqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
         MqttEventObserver observer = MqttEventObserver.of(clientObject);
+        long connection = observer.connectionGeneration();
         try {
             subscriber.disconnect();
             observer.linkState(false);
             subscriber.close();
         } catch (MqttException e) {
             // Retired only when no connection is left: a failed stop can leave the connection usable
-            observer.stopFailed(e);
+            observer.stopFailed(e, connection);
             return MqttUtils.createMqttError(e);
         }
         observer.closed();
@@ -132,13 +134,14 @@ public final class ListenerActions {
     public static Object externImmediateStop(BObject clientObject) {
         MqttClient subscriber = (MqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
         MqttEventObserver observer = MqttEventObserver.of(clientObject);
+        long connection = observer.connectionGeneration();
         try {
             subscriber.disconnectForcibly();
             observer.linkState(false);
             subscriber.close();
         } catch (MqttException e) {
             // Retired only when no connection is left: a failed stop can leave the connection usable
-            observer.stopFailed(e);
+            observer.stopFailed(e, connection);
             return MqttUtils.createMqttError(e);
         }
         observer.closed();
