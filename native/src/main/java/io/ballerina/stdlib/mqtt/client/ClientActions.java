@@ -29,8 +29,12 @@ import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BStream;
 import io.ballerina.runtime.api.values.BString;
 import io.ballerina.runtime.api.values.BTypedesc;
+import io.ballerina.runtime.observability.ObserverContext;
+import io.ballerina.stdlib.mqtt.observability.MqttEventObserver;
+import io.ballerina.stdlib.mqtt.observability.MqttTracingUtil;
 import io.ballerina.stdlib.mqtt.utils.MqttConstants;
 import io.ballerina.stdlib.mqtt.utils.MqttUtils;
+import org.eclipse.paho.mqttv5.client.IMqttToken;
 import org.eclipse.paho.mqttv5.client.MqttClient;
 import org.eclipse.paho.mqttv5.client.MqttConnectionOptions;
 import org.eclipse.paho.mqttv5.client.persist.MemoryPersistence;
@@ -39,6 +43,7 @@ import org.eclipse.paho.mqttv5.common.MqttMessage;
 import org.eclipse.paho.mqttv5.common.MqttSubscription;
 
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -68,17 +73,27 @@ public final class ClientActions {
     public static Object externInit(BObject clientObject, BString serverUri, BString clientId,
                                     BMap<BString, Object> clientConfiguration) {
         try {
-            MqttClient publisher = new MqttClient(serverUri.getValue(), clientId.getValue(), new MemoryPersistence());
+            // Publishes as MqttClient does, but returns each publish's token, so its acknowledgement can be read
+            MqttClient publisher = new TokenReturningMqttClient(serverUri.getValue(), clientId.getValue(),
+                    new MemoryPersistence());
             MqttConnectionOptions options = MqttUtils.getMqttConnectOptions(clientConfiguration);
             setWillMessage(clientConfiguration, options);
-            publisher.connect(options);
+            MqttEventObserver.attachToClient(clientObject, serverUri, clientConfiguration);
+            MqttEventObserver observer = MqttEventObserver.of(clientObject);
+            try {
+                publisher.connect(options);
+            } catch (MqttException e) {
+                observer.failed(e);
+                throw e;
+            }
+            observer.linkState(true);
             LinkedBlockingQueue blockingQueue = new LinkedBlockingQueue<>();
             LinkedBlockingQueue deliveryTokenQueue = new LinkedBlockingQueue<>();
             clientObject.addNativeData(RESPONSE_QUEUE, blockingQueue);
             clientObject.addNativeData(DELIVERY_TOKEN_QUEUE, deliveryTokenQueue);
             clientObject.addNativeData(MqttConstants.MQTT_CLIENT, publisher);
             clientObject.addNativeData(CLIENT_EXECUTOR_SERVICES, new ArrayList<ExecutorService>());
-            publisher.setCallback(new MqttClientCallbackImpl(blockingQueue, deliveryTokenQueue));
+            publisher.setCallback(new MqttClientCallbackImpl(blockingQueue, deliveryTokenQueue, observer));
         } catch (BError e) {
             return e;
         } catch (Exception e) {
@@ -87,7 +102,7 @@ public final class ClientActions {
         return null;
     }
 
-    public static Object externSubscribe(BObject clientObject, BArray subscriptions) {
+    public static Object externSubscribe(Environment env, BObject clientObject, BArray subscriptions) {
         MqttClient publisher = (MqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
         MqttSubscription[] mqttSubscriptions = new MqttSubscription[subscriptions.size()];
         for (int i = 0; i < subscriptions.size(); i++) {
@@ -95,36 +110,63 @@ public final class ClientActions {
             mqttSubscriptions[i] = new MqttSubscription(topicSubscription.getStringValue(MqttConstants.TOPIC)
                     .getValue(), topicSubscription.getIntValue(MqttConstants.BQOS).intValue());
         }
+        MqttEventObserver observer = MqttEventObserver.of(clientObject);
+        // Recorded before subscribing, so the first messages are counted against their topic filter, then
+        // reconciled with what the broker accepted
+        Object added = observer.subscribed(subscriptions);
+        MqttTracingUtil.startCall(env, observer, null);
         try {
-            publisher.subscribe(mqttSubscriptions);
+            IMqttToken token = publisher.subscribe(mqttSubscriptions);
+            observer.subscribeAcknowledged(subscriptions, token == null ? null : token.getReasonCodes(), added);
+            observer.linkState(true);
         } catch (MqttException e) {
+            observer.subscribeFailed(added);
+            observer.failed(e);
             return MqttUtils.createMqttError(e);
         }
         return null;
     }
 
     public static Object externPublish(Environment env, BObject clientObject, BString topic, BMap message) {
-        MqttClient publisher = (MqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
+        // Always a TokenReturningMqttClient: externInit creates it
+        TokenReturningMqttClient publisher =
+                (TokenReturningMqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
         MqttMessage mqttMessage = generateMqttMessage(message);
+        MqttEventObserver observer = MqttEventObserver.of(clientObject);
+        ObserverContext observerContext = MqttTracingUtil.startPublishCall(env, observer, topic.getValue());
+        MqttTracingUtil.tracePublish(observerContext, mqttMessage);
         return env.yieldAndRun(() -> {
             try {
-                publisher.publish(topic.getValue(), mqttMessage);
+                // A refusal in the broker's acknowledgement (a reason code of 0x80 or more) is a failed publish,
+                // though the call itself succeeds. It is read from this publish's own token, not from the shared
+                // token queue below, which publishes running at the same time share.
+                IMqttToken token = publisher.publishAndReturnToken(topic.getValue(), mqttMessage);
+                boolean refused = MqttEventObserver.isFailure(token.getReasonCodes());
                 LinkedBlockingQueue deliveryTokenQueue = (LinkedBlockingQueue) clientObject
                         .getNativeData(DELIVERY_TOKEN_QUEUE);
-                return deliveryTokenQueue.take();
+                Object deliveryToken = deliveryTokenQueue.take();
+                observer.published(topic.getValue(), !refused, mqttMessage.getPayload().length);
+                observer.linkState(true);
+                return deliveryToken;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                observer.published(topic.getValue(), false, 0);
                 return MqttUtils.createMqttError(e);
             } catch (MqttException e) {
-            return MqttUtils.createMqttError(e);
-        }
-    });
-}
+                observer.published(topic.getValue(), false, 0);
+                observer.failed(e);
+                return MqttUtils.createMqttError(e);
+            }
+        });
+    }
 
-    public static Object externReceive(BObject clientObject, BTypedesc bTypedesc) {
+    public static Object externReceive(Environment env, BObject clientObject, BTypedesc bTypedesc) {
         LinkedBlockingQueue blockingQueue = (LinkedBlockingQueue) clientObject.getNativeData(RESPONSE_QUEUE);
         ExecutorService responseExecutorService = Executors.newCachedThreadPool(new ClientThreadFactory());
         BObject streamIterator = ValueCreator.createObjectValue(getModule(), STREAM_ITERATOR);
+        MqttEventObserver observer = MqttEventObserver.of(clientObject);
+        MqttTracingUtil.startCall(env, observer, null);
+        observer.shareWith(streamIterator);
         streamIterator.addNativeData(RESPONSE_QUEUE, blockingQueue);
         streamIterator.addNativeData(RESPONSE_EXECUTOR_SERVICE, responseExecutorService);
         ((ArrayList<ExecutorService>) clientObject.getNativeData(CLIENT_EXECUTOR_SERVICES))
@@ -135,38 +177,53 @@ public final class ClientActions {
         return bStream;
     }
 
-    public static Object externClose(BObject clientObject) {
+    public static Object externClose(Environment env, BObject clientObject) {
         MqttClient publisher = (MqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
+        MqttEventObserver observer = MqttEventObserver.of(clientObject);
+        MqttTracingUtil.startCall(env, observer, null);
         ((ArrayList<ExecutorService>) clientObject.getNativeData(CLIENT_EXECUTOR_SERVICES))
                 .forEach(ExecutorService::shutdown);
+        long connection = observer.connectionGeneration();
         try {
             publisher.close();
         } catch (MqttException e) {
+            // Close refuses a client that is still connected, which keeps working, so the observer keeps observing
+            // it; it is retired only when the error says no connection is left
+            observer.stopFailed(e, connection);
             return MqttUtils.createMqttError(e);
         }
+        observer.closed();
         return null;
     }
 
-    public static Object externIsConnected(BObject clientObject) {
+    public static Object externIsConnected(Environment env, BObject clientObject) {
         MqttClient publisher = (MqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
+        MqttTracingUtil.startCall(env, MqttEventObserver.of(clientObject), null);
         return publisher.isConnected();
     }
 
-    public static Object externDisconnect(BObject clientObject) {
+    public static Object externDisconnect(Environment env, BObject clientObject) {
         MqttClient publisher = (MqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
+        MqttEventObserver observer = MqttEventObserver.of(clientObject);
+        MqttTracingUtil.startCall(env, observer, null);
         try {
             publisher.disconnect();
         } catch (MqttException e) {
+            observer.failed(e);
             return MqttUtils.createMqttError(e);
         }
+        observer.linkState(false);
         return null;
     }
 
-    public static Object externReconnect(BObject clientObject) {
+    public static Object externReconnect(Environment env, BObject clientObject) {
         MqttClient publisher = (MqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
+        MqttEventObserver observer = MqttEventObserver.of(clientObject);
+        MqttTracingUtil.startCall(env, observer, null);
         try {
             publisher.reconnect();
         } catch (MqttException e) {
+            observer.failed(e);
             return MqttUtils.createMqttError(e);
         }
         return null;
@@ -174,9 +231,14 @@ public final class ClientActions {
 
     public static Object nextResult(Environment env, BObject streamIterator) {
         BlockingQueue<?> messageQueue = (BlockingQueue<?>) streamIterator.getNativeData(RESPONSE_QUEUE);
+        MqttEventObserver observer = MqttEventObserver.of(streamIterator);
+        // Read before the call yields, as the context belongs to the calling strand
+        ObserverContext caller = MqttTracingUtil.currentContext(env);
         return env.yieldAndRun(() -> {
             try {
                 BMap message = (BMap) messageQueue.take();
+                observer.unbuffered(message);
+                MqttTracingUtil.traceClientReceive(caller, observer, message, topicOf(message));
                 return message;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -188,9 +250,20 @@ public final class ClientActions {
     public static void closeStream(BObject streamIterator) {
         BlockingQueue<?> messageQueue = (BlockingQueue<?>) streamIterator.getNativeData(RESPONSE_QUEUE);
         ExecutorService executor = (ExecutorService) streamIterator.getNativeData(RESPONSE_EXECUTOR_SERVICE);
-        messageQueue.clear();
+        List<Object> discarded = new ArrayList<>();
+        messageQueue.drainTo(discarded);
+        MqttEventObserver observer = MqttEventObserver.of(streamIterator);
+        discarded.forEach(observer::unbuffered);
         executor.shutdown();
         streamIterator.addNativeData(RESPONSE_QUEUE, null);
+    }
+
+    private static String topicOf(Object message) {
+        if (message instanceof BMap<?, ?> record) {
+            Object topic = record.get(MqttConstants.TOPIC);
+            return topic == null ? null : topic.toString();
+        }
+        return null;
     }
 
     private static void setWillMessage(BMap<BString, Object> clientConfiguration, MqttConnectionOptions options) {

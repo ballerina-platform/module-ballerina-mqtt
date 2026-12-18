@@ -3,6 +3,21 @@ This file contains all the notable changes done to the Ballerina MQTT package th
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Observability for event integrations: the `event_total`, `event_bytes_transferred_total`, `event_inprogress` and `event_links_active` metrics for clients and listeners, the connector's tags on the runtime's own client and handler metrics and spans, W3C trace context in the MQTT 5 user properties of published messages, listener handler spans that continue the publisher's trace, and span links from `Caller->complete()` and from messages taken from a client stream to the messages they concern
+
+  - A QoS 0 message has no acknowledgement and is counted settled (`accepted`) on delivery. Without manual acknowledgements, the MQTT client acknowledges a message when the handler returns, even when the handler returned an error or panicked, so such a message is counted `accepted` too
+  - The `Client:receive` span records a message being taken from a client stream and has no duration; it is not a latency measure
+  - `Caller->complete()` still sends the acknowledgement on a separate thread after it returns, so its outcome is on a child span, `Caller:acknowledge`
+  - When the connection drops, messages handed out on it and not acknowledged are counted `released`
+  - `destination.template` is the matching subscribed topic filter for received messages, but the topic itself for published ones: publishing to topics that contain ids (`devices/<id>/telemetry`) creates one series per topic
+
+### Changed
+- Build against Ballerina 2201.14.2 and Java 25, needed for span links. The module now needs Ballerina 2201.14.2 or later
+- Call listener service methods from a new virtual thread per message, waited for in order, so every handler span continues its publisher's trace
+
 ## [1.4.3] - 2026-10-08
 
 ### Changed

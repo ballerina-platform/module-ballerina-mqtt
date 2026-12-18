@@ -27,6 +27,11 @@ import io.ballerina.runtime.api.values.BError;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
+import io.ballerina.runtime.observability.ObserverContext;
+import io.ballerina.stdlib.mqtt.observability.MqttDelivery;
+import io.ballerina.stdlib.mqtt.observability.MqttEventObserver;
+import io.ballerina.stdlib.mqtt.observability.MqttObservabilityConstants;
+import io.ballerina.stdlib.mqtt.observability.MqttTracingUtil;
 import io.ballerina.stdlib.mqtt.utils.MqttConstants;
 import io.ballerina.stdlib.mqtt.utils.MqttUtils;
 import org.eclipse.paho.mqttv5.client.IMqttToken;
@@ -53,21 +58,29 @@ public class MqttListenerCallbackImpl implements MqttCallback {
     private final Runtime runtime;
     private final BObject service;
     private final MqttClient subscriber;
+    private final MqttEventObserver observer;
+    private final boolean manualAcks;
 
-    public MqttListenerCallbackImpl(Environment environment, BObject service, MqttClient subscriber) {
+    public MqttListenerCallbackImpl(Environment environment, BObject service, MqttClient subscriber,
+                                    MqttEventObserver observer, boolean manualAcks) {
         this.runtime = environment.getRuntime();
         this.service = service;
         this.subscriber = subscriber;
+        this.observer = observer;
+        this.manualAcks = manualAcks;
     }
 
     @Override
     public void disconnected(MqttDisconnectResponse disconnectResponse) {
+        // Messages handed out on this connection and not acknowledged go back to the broker
+        observer.connectionLost();
         BError mqttError = MqttUtils.createMqttError(disconnectResponse.getException());
         invokeOnError(mqttError);
     }
 
     @Override
     public void mqttErrorOccurred(MqttException exception) {
+        observer.failed(exception);
         BError mqttError = MqttUtils.createMqttError(exception);
         invokeOnError(mqttError);
     }
@@ -78,7 +91,9 @@ public class MqttListenerCallbackImpl implements MqttCallback {
     }
 
     @Override
-    public void connectComplete(boolean reconnect, String serverURI) {}
+    public void connectComplete(boolean reconnect, String serverURI) {
+        observer.linkState(true);
+    }
 
     @Override
     public void authPacketArrived(int reasonCode, MqttProperties properties) {}
@@ -89,12 +104,20 @@ public class MqttListenerCallbackImpl implements MqttCallback {
     }
 
     private void invokeOnMessage(MqttMessage message, String topic) {
+        boolean handled = isMethodImplemented(MqttConstants.ONMESSAGE);
+        MqttDelivery delivery = observer.received(message, topic, handled);
+        observer.linkState(true);
         BMap<BString, Object> bMqttMessage = getBMqttMessage(message, topic);
         boolean callerExists = isCallerAvailable();
-        if (!isMethodImplemented(MqttConstants.ONMESSAGE)) {
+        if (!handled) {
+            // Never handed to the application: counted skipped and taken out of the in-flight count
+            observer.skipped(delivery, MqttObservabilityConstants.REASON_NO_HANDLER_MATCHED);
             invokeOnError(MqttUtils.createMqttError(new NoSuchMethodException("method onMessage not found")));
             return;
         }
+        ObserverContext handlerContext = MqttTracingUtil.createHandlerContext(observer, message, topic,
+                MqttObservabilityConstants.HANDLER_ON_MESSAGE);
+        ServiceDispatcher.CallOutcome outcome;
         if (callerExists) {
             BObject callerObject = ValueCreator.createObjectValue(getModule(), MqttConstants.CALLER);
             callerObject.addNativeData(MqttConstants.SUBSCRIBER, subscriber);
@@ -108,23 +131,21 @@ public class MqttListenerCallbackImpl implements MqttCallback {
                 callerObject.addNativeData(MqttConstants.CORRELATION_DATA,
                         message.getProperties().getCorrelationData());
             }
-            try {
-                Object result = runtime.callMethod(service, MqttConstants.ONMESSAGE, null, bMqttMessage, callerObject);
-                if (result instanceof BError error) {
-                    error.printStackTrace();
-                }
-            } catch (BError bError) {
-                bError.printStackTrace();
-            }
+            observer.shareWith(callerObject);
+            MqttTracingUtil.rememberDelivery(callerObject, delivery, handlerContext, message);
+            outcome = ServiceDispatcher.callMethod(runtime, service, MqttConstants.ONMESSAGE, handlerContext,
+                    bMqttMessage, callerObject);
         } else {
-            try {
-                Object result = runtime.callMethod(service, MqttConstants.ONMESSAGE, null, bMqttMessage);
-                if (result instanceof BError error) {
-                    error.printStackTrace();
-                }
-            } catch (BError bError) {
-                bError.printStackTrace();
-            }
+            outcome = ServiceDispatcher.callMethod(runtime, service, MqttConstants.ONMESSAGE, handlerContext,
+                    bMqttMessage);
+        }
+        handleOutcome(outcome);
+        // Without manual acknowledgements, the MQTT client acknowledges the message when this callback returns
+        // normally, even after the handler returned an error or panicked. Counted after handleOutcome, which throws
+        // only what makes the callback fail, in which case there is no acknowledgement and the message stays in
+        // flight until the listener stops.
+        if (!manualAcks) {
+            observer.autoSettled(delivery, MqttObservabilityConstants.NONE);
         }
     }
 
@@ -133,14 +154,15 @@ public class MqttListenerCallbackImpl implements MqttCallback {
             bError.printStackTrace();
             return;
         }
-        try {
-            Object result = runtime.callMethod(service, MqttConstants.ONERROR, null, bError);
-            if (result instanceof BError error) {
-                error.printStackTrace();
-            }
-        } catch (BError error) {
+        ObserverContext handlerContext = MqttTracingUtil.createHandlerContext(observer, null, null,
+                MqttObservabilityConstants.HANDLER_ON_ERROR);
+        ServiceDispatcher.CallOutcome outcome = ServiceDispatcher.callMethod(runtime, service,
+                MqttConstants.ONERROR, handlerContext, bError);
+        if (outcome.failure() instanceof BError) {
             bError.printStackTrace();
+            return;
         }
+        handleOutcome(outcome);
     }
 
     private void invokeOnComplete(IMqttToken token) {
@@ -149,13 +171,28 @@ public class MqttListenerCallbackImpl implements MqttCallback {
         }
         BMap<BString, Object> bMqttToken;
         bMqttToken = getMqttDeliveryToken(token);
-        try {
-            Object result = runtime.callMethod(service, MqttConstants.ONCOMPLETE, null, bMqttToken);
-            if (result instanceof BError error) {
-                error.printStackTrace();
-            }
-        } catch (BError bError) {
+        String topic = token.getTopics() == null || token.getTopics().length == 0 ? null : token.getTopics()[0];
+        ObserverContext handlerContext = MqttTracingUtil.createHandlerContext(observer, null, topic,
+                MqttObservabilityConstants.HANDLER_ON_COMPLETE);
+        handleOutcome(ServiceDispatcher.callMethod(runtime, service, MqttConstants.ONCOMPLETE, handlerContext,
+                bMqttToken));
+    }
+
+    // A returned error or a panic is printed, as before; an unchecked exception or an error the call threw is thrown
+    // again, as it was when the service was called on this thread
+    private static void handleOutcome(ServiceDispatcher.CallOutcome outcome) {
+        if (outcome.result() instanceof BError error) {
+            error.printStackTrace();
+        }
+        Throwable thrown = outcome.failure();
+        if (thrown instanceof BError bError) {
             bError.printStackTrace();
+        } else if (thrown instanceof RuntimeException runtimeException) {
+            throw runtimeException;
+        } else if (thrown instanceof Error error) {
+            throw error;
+        } else if (thrown != null) {
+            thrown.printStackTrace();
         }
     }
 

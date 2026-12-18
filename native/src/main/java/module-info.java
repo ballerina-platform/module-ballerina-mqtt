@@ -22,4 +22,6 @@ module io.ballerina.stdlib.mqtt {
     requires org.eclipse.paho.mqttv5.client;
     requires org.bouncycastle.provider;
     requires org.bouncycastle.pkix;
+    requires java.logging;
+    requires static io.opentelemetry.api;
 }
