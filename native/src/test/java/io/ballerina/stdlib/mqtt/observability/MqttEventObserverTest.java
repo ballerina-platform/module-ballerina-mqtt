@@ -528,6 +528,44 @@ public class MqttEventObserverTest {
     }
 
     @Test
+    public void testMessageWithoutHandlerIsNeverSettled() {
+        MqttEventObserver observer = listener();
+        for (int qos = 0; qos <= 1; qos++) {
+            MqttDelivery delivery = observer.received(message(qos, "x"), "events", false);
+            observer.skipped(delivery, MqttObservabilityConstants.REASON_NO_HANDLER_MATCHED);
+        }
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "received", "event.outcome", "success")), 2);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "received", "event.outcome", "skipped")), 2);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled")), 0, "a QoS 0 one is not settled either");
+        Assert.assertEquals(observer.inflight(), 0);
+    }
+
+    @Test
+    public void testLostConnectionReleasesItsDeliveries() {
+        MqttEventObserver observer = listener();
+        Map<String, String> link = Map.of("type", "listener");
+        observer.linkState(true);
+        MqttDelivery lost = observer.received(message(1, "x"), "events");
+
+        // The disconnected callback: the unacknowledged delivery is released and the link is down
+        observer.connectionLost();
+        Assert.assertTrue(lost.isFinished());
+        Assert.assertEquals(observer.inflight(), 0);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "released")), 1);
+        Assert.assertEquals(gauge(LINKS, link), 0.0);
+
+        // After the reconnect the broker sends it again: counted in flight once, not twice
+        observer.linkState(true);
+        observer.received(message(1, "x"), "events");
+        Assert.assertEquals(observer.inflight(), 1);
+        Assert.assertEquals(gauge(INPROGRESS, Map.of("inprogress.kind", "inflight")), 1.0);
+        // A late complete of the lost one is not counted
+        observer.settled(lost, null);
+        Assert.assertEquals(counter(EVENTS, Map.of("event.stage", "settled", "event.outcome", "accepted")), 0);
+        MqttEventObserver.of(null).connectionLost();
+    }
+
+    @Test
     public void testReconnectDuringAFailedStopKeepsTheLinkAndItsDeliveries() {
         MqttEventObserver observer = listener();
         Map<String, String> link = Map.of("type", "listener");

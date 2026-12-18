@@ -329,6 +329,17 @@ public final class MqttEventObserver {
      * @return the delivery, to be passed to its settlement; never {@code null}
      */
     public MqttDelivery received(MqttMessage message, String topic) {
+        return received(message, topic, true);
+    }
+
+    /**
+     * Records one message a listener received, as {@link #received(MqttMessage, String)} does. A message that will
+     * not be handed to the application (no handler for it) is only counted received: it is neither settled on
+     * delivery nor tracked in flight, and {@link #skipped} counts what happened to it.
+     *
+     * @param handedOut whether the message is handed to the application
+     */
+    public MqttDelivery received(MqttMessage message, String topic, boolean handedOut) {
         MqttDelivery delivery = new MqttDelivery(NONE, NONE);
         if (!enabled || message == null) {
             return delivery;
@@ -342,6 +353,9 @@ public final class MqttEventObserver {
                     NONE, 1);
             MqttMetricsUtil.reportBytesTransferred(destinationContext(delivery.getDestination()),
                     MqttObservabilityConstants.DIRECTION_INBOUND, sizeOf(message));
+            if (!handedOut) {
+                return delivery;
+            }
             if (message.getQos() == 0) {
                 delivery.finish();
                 reportSettled(delivery, MqttObservabilityConstants.OUTCOME_ACCEPTED, NONE);
@@ -567,6 +581,17 @@ public final class MqttEventObserver {
             linkDownUnlessReconnectedSince(connection);
         } catch (Throwable t) {
             LOGGER.log(Level.FINE, "Failed to record a lost MQTT connection", t);
+        }
+    }
+
+    /**
+     * Records the connection dropping (the MQTT client's disconnected callback). The messages handed out on it and
+     * not acknowledged can no longer be acknowledged: they are released, as the broker delivers them again, so a
+     * redelivery after a reconnect is not counted in flight twice. The link goes down.
+     */
+    public void connectionLost() {
+        if (enabled) {
+            connectionGone(connectionGeneration());
         }
     }
 

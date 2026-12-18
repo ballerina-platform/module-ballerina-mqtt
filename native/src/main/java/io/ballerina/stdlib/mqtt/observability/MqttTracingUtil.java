@@ -93,6 +93,27 @@ public final class MqttTracingUtil {
     }
 
     /**
+     * Tags a publish (a client's publish or a Caller's respond) that is running now and returns its observer context.
+     * Its destination is the topic published to, as on the {@code event_total} published count, even when the
+     * client also subscribes to a filter that matches it.
+     */
+    public static ObserverContext startPublishCall(Environment env, MqttEventObserver observer, String topic) {
+        ObserverContext context = observer.tagRuntimeCall(env, topic);
+        BSpan span = spanOf(context);
+        if (span != null) {
+            try {
+                Map<String, String> tags = standardSpanTags(observer, topic);
+                // A publish is not consumed through a subscription
+                tags.remove(MqttObservabilityConstants.TAG_CONSUMER_GROUP);
+                span.addTags(tags);
+            } catch (Throwable t) {
+                LOGGER.log(Level.FINE, "Failed to tag an MQTT publish", t);
+            }
+        }
+        return context;
+    }
+
+    /**
      * Returns the observer context of the code running now, or {@code null} when tracing is off or it is not
      * observed. Read it before the call yields.
      */
@@ -267,11 +288,40 @@ public final class MqttTracingUtil {
     }
 
     /**
-     * Tags the span of a Caller's complete with its outcome, once the acknowledgement has been sent or has failed:
-     * accepted, or released with ack_failed, as the {@code event_total} settled count records it.
+     * Starts the span of the acknowledgement a Caller's complete sends on a separate thread, as a child of the
+     * complete call's span. The call returns before the acknowledgement is sent, so its own span cannot carry the
+     * outcome; this span does, when {@link #finishAcknowledgementSpan} ends it.
+     *
+     * @return the span, or {@code null} when the call is not traced
      */
-    public static void traceSettlementOutcome(ObserverContext context, Throwable error) {
-        BSpan span = spanOf(context);
+    public static BSpan startAcknowledgementSpan(ObserverContext settlementContext, MqttEventObserver observer) {
+        BSpan parent = spanOf(settlementContext);
+        if (parent == null) {
+            return null;
+        }
+        try {
+            String serviceName = settlementContext.getServiceName();
+            BSpan span = BSpan.start(parent, serviceName == null ? MqttObservabilityConstants.SERVICE_NAME
+                    : serviceName, operationName(MqttObservabilityConstants.OBJECT_CALLER,
+                    MqttObservabilityConstants.ACTION_ACKNOWLEDGE), true);
+            Map<String, String> tags = standardSpanTags(observer, null);
+            tags.put(MqttObservabilityConstants.TAG_MODULE, MqttObservabilityConstants.MODULE_MQTT);
+            tags.put(MqttObservabilityConstants.TAG_PROTOCOL, MqttObservabilityConstants.PROTOCOL_MQTT);
+            tags.put(MqttObservabilityConstants.TAG_TYPE, observer.getType());
+            tags.put(MqttObservabilityConstants.TAG_EVENT_STAGE, MqttObservabilityConstants.STAGE_SETTLED);
+            span.addTags(tags);
+            return span;
+        } catch (Throwable t) {
+            LOGGER.log(Level.FINE, "Failed to start the span of an MQTT acknowledgement", t);
+            return null;
+        }
+    }
+
+    /**
+     * Ends the span of an acknowledgement with its outcome: accepted, or released with ack_failed, as the
+     * {@code event_total} settled count records it.
+     */
+    public static void finishAcknowledgementSpan(BSpan span, Throwable error) {
         if (span == null) {
             return;
         }
@@ -284,8 +334,9 @@ public final class MqttTracingUtil {
                         MqttObservabilityConstants.REASON_ACK_FAILED);
             }
         } catch (Throwable t) {
-            LOGGER.log(Level.FINE, "Failed to tag the outcome of an MQTT settlement", t);
+            LOGGER.log(Level.FINE, "Failed to tag the outcome of an MQTT acknowledgement", t);
         }
+        finishSpan(span, error != null);
     }
 
     /**

@@ -106,6 +106,8 @@ public final class MqttObservabilityConstants {
     // Tracing
     static final String OBJECT_CLIENT = "Client";
     static final String ACTION_RECEIVE = "receive";
+    static final String OBJECT_CALLER = "Caller";
+    static final String ACTION_ACKNOWLEDGE = "acknowledge";
     static final String SERVICE_NAME = "mqtt";
     static final String TRACEPARENT = "traceparent";
     static final int MAX_TRACKED_MESSAGES = 10000;

@@ -72,7 +72,8 @@ public class MqttListenerCallbackImpl implements MqttCallback {
 
     @Override
     public void disconnected(MqttDisconnectResponse disconnectResponse) {
-        observer.linkState(false);
+        // Messages handed out on this connection and not acknowledged go back to the broker
+        observer.connectionLost();
         BError mqttError = MqttUtils.createMqttError(disconnectResponse.getException());
         invokeOnError(mqttError);
     }
@@ -103,11 +104,12 @@ public class MqttListenerCallbackImpl implements MqttCallback {
     }
 
     private void invokeOnMessage(MqttMessage message, String topic) {
-        MqttDelivery delivery = observer.received(message, topic);
+        boolean handled = isMethodImplemented(MqttConstants.ONMESSAGE);
+        MqttDelivery delivery = observer.received(message, topic, handled);
         observer.linkState(true);
         BMap<BString, Object> bMqttMessage = getBMqttMessage(message, topic);
         boolean callerExists = isCallerAvailable();
-        if (!isMethodImplemented(MqttConstants.ONMESSAGE)) {
+        if (!handled) {
             // Never handed to the application: counted skipped and taken out of the in-flight count
             observer.skipped(delivery, MqttObservabilityConstants.REASON_NO_HANDLER_MATCHED);
             invokeOnError(MqttUtils.createMqttError(new NoSuchMethodException("method onMessage not found")));

@@ -233,11 +233,10 @@ public class MqttTracingUtilTest {
         settlement.setParent(observedCall("elsewhere"));
         RecordedSpan settlementSpan = spans().get(spans().size() - 2);
         MqttTracingUtil.traceSettlement(settlement, caller);
-        Assert.assertNull(settlementSpan.attributes.get("event.outcome"), "the outcome is known only after the ack");
-        MqttTracingUtil.traceSettlementOutcome(settlement, null);
+        // The call returns before the acknowledgement is sent: the outcome is on the acknowledgement's span
+        Assert.assertNull(settlementSpan.attributes.get("event.outcome"));
 
         Assert.assertEquals(settlementSpan.attributes.get("event.stage"), "settled");
-        Assert.assertEquals(settlementSpan.attributes.get("event.outcome"), "accepted");
         Assert.assertEquals(settlementSpan.attributes.get("event.position"), "7");
         Assert.assertEquals(settlementSpan.links.size(), 2);
         Assert.assertEquals(settlementSpan.links.get(0).getTraceId(), "4bf92f3577b34da6a3ce929d0e0e4736");
@@ -276,12 +275,36 @@ public class MqttTracingUtilTest {
     }
 
     @Test
-    public void testFailedSettlementSpanAgreesWithTheMetric() {
+    public void testAcknowledgementSpanCarriesTheOutcome() {
         ObserverContext settlement = observedCall("ballerina/mqtt/Caller:complete");
-        MqttTracingUtil.traceSettlementOutcome(settlement, new IllegalStateException("not connected"));
-        MqttTracingUtil.traceSettlementOutcome(null, null);
-        Assert.assertEquals(lastSpan().attributes.get("event.outcome"), "released");
-        Assert.assertEquals(lastSpan().attributes.get("event.outcome_reason"), "ack_failed");
+        settlement.setServiceName("orders");
+        RecordedSpan completeSpan = lastSpan();
+
+        BSpan accepted = MqttTracingUtil.startAcknowledgementSpan(settlement, observer());
+        RecordedSpan acceptedSpan = lastSpan();
+        Assert.assertFalse(acceptedSpan.ended, "open until the acknowledgement is sent");
+        MqttTracingUtil.finishAcknowledgementSpan(accepted, null);
+
+        Assert.assertEquals(acceptedSpan.name, "ballerina/mqtt/Caller:acknowledge");
+        Assert.assertEquals(acceptedSpan.parentSpanId, completeSpan.context.getSpanId());
+        Assert.assertTrue(acceptedSpan.ended);
+        Assert.assertEquals(acceptedSpan.attributes.get("event.stage"), "settled");
+        Assert.assertEquals(acceptedSpan.attributes.get("event.outcome"), "accepted");
+        Assert.assertEquals(acceptedSpan.attributes.get("module"), "mqtt");
+        Assert.assertEquals(acceptedSpan.attributes.get("type"), "listener");
+
+        // A failed acknowledgement agrees with the metric: released, ack_failed, and an error
+        BSpan failed = MqttTracingUtil.startAcknowledgementSpan(observedCall("complete"), observer());
+        RecordedSpan failedSpan = lastSpan();
+        MqttTracingUtil.finishAcknowledgementSpan(failed, new IllegalStateException("not connected"));
+        Assert.assertEquals(failedSpan.attributes.get("event.outcome"), "released");
+        Assert.assertEquals(failedSpan.attributes.get("event.outcome_reason"), "ack_failed");
+        Assert.assertEquals(failedSpan.attributes.get(ObservabilityConstants.TAG_KEY_ERROR),
+                ObservabilityConstants.TAG_TRUE_VALUE);
+
+        // Not traced: nothing to start or finish
+        Assert.assertNull(MqttTracingUtil.startAcknowledgementSpan(null, observer()));
+        MqttTracingUtil.finishAcknowledgementSpan(null, null);
     }
 
     @Test

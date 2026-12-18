@@ -204,7 +204,8 @@ public class MqttObservabilityFailureTest {
         MqttTracingUtil.tracePublish(call, message(1, "y"));
         handler.setSpan(BSpan.start("svc", "onMessage", false));
         MqttTracingUtil.traceSettlement(call, caller);
-        MqttTracingUtil.traceSettlementOutcome(call, null);
+        Assert.assertNull(MqttTracingUtil.startAcknowledgementSpan(call, observer));
+        MqttTracingUtil.finishAcknowledgementSpan(BSpan.start("svc", "acknowledge", true), null);
         MqttTracingUtil.traceClientReceive(null, observer, pulled, "t");
         MqttTracingUtil.finishSpan(BSpan.start("svc", "op", true), true);
         Assert.assertNotNull(handler.getSpan());

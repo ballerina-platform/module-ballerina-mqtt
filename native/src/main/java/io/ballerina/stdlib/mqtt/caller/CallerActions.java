@@ -22,6 +22,7 @@ import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.observability.ObserverContext;
+import io.ballerina.runtime.observability.tracer.BSpan;
 import io.ballerina.stdlib.mqtt.observability.MqttDelivery;
 import io.ballerina.stdlib.mqtt.observability.MqttEventObserver;
 import io.ballerina.stdlib.mqtt.observability.MqttTracingUtil;
@@ -54,18 +55,21 @@ public final class CallerActions {
         MqttDelivery delivery = MqttTracingUtil.deliveryOf(callerObject);
         ObserverContext observerContext = MqttTracingUtil.startSettlementCall(env, observer, delivery);
         MqttTracingUtil.traceSettlement(observerContext, callerObject);
+        // The acknowledgement is sent on a separate thread, after this call returns, so its outcome goes on a span of
+        // its own, a child of this call's span
+        BSpan acknowledgement = MqttTracingUtil.startAcknowledgementSpan(observerContext, observer);
         return env.yieldAndRun(() -> {
-            // Acknowledged before the call returns, so its span records the outcome. As before, a failure is printed
-            // and not returned to the caller.
-            try {
-                subscriber.messageArrivedComplete(messageId, qos);
-                observer.settled(delivery, null);
-                MqttTracingUtil.traceSettlementOutcome(observerContext, null);
-            } catch (MqttException e) {
-                observer.settled(delivery, e);
-                MqttTracingUtil.traceSettlementOutcome(observerContext, e);
-                MqttUtils.createMqttError(e).printStackTrace();
-            }
+            executorService.execute(() -> {
+                try {
+                    subscriber.messageArrivedComplete(messageId, qos);
+                    observer.settled(delivery, null);
+                    MqttTracingUtil.finishAcknowledgementSpan(acknowledgement, null);
+                } catch (MqttException e) {
+                    observer.settled(delivery, e);
+                    MqttTracingUtil.finishAcknowledgementSpan(acknowledgement, e);
+                    throw MqttUtils.createMqttError(e);
+                }
+            });
             return null;
         });
     }
@@ -82,7 +86,7 @@ public final class CallerActions {
             mqttMessage.getProperties().setCorrelationData(correlationData);
         }
         MqttEventObserver observer = MqttEventObserver.of(callerObject);
-        ObserverContext observerContext = MqttTracingUtil.startCall(env, observer, responseTopic);
+        ObserverContext observerContext = MqttTracingUtil.startPublishCall(env, observer, responseTopic);
         MqttTracingUtil.tracePublish(observerContext, mqttMessage);
         return env.yieldAndRun(() -> {
             executorService.execute(() -> {

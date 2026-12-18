@@ -10,12 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
   - A QoS 0 message has no acknowledgement and is counted settled (`accepted`) on delivery. Without manual acknowledgements, the MQTT client acknowledges a message when the handler returns, even when the handler returned an error or panicked, so such a message is counted `accepted` too
   - The `Client:receive` span records a message being taken from a client stream and has no duration; it is not a latency measure
+  - `Caller->complete()` still sends the acknowledgement on a separate thread after it returns, so its outcome is on a child span, `Caller:acknowledge`
+  - When the connection drops, messages handed out on it and not acknowledged are counted `released`
   - `destination.template` is the matching subscribed topic filter for received messages, but the topic itself for published ones: publishing to topics that contain ids (`devices/<id>/telemetry`) creates one series per topic
 
 ### Changed
 - Build against Ballerina 2201.14.2 and Java 25, needed for span links. The module now needs Ballerina 2201.14.2 or later
 - Call listener service methods from a new virtual thread per message, waited for in order, so every handler span continues its publisher's trace
-- `Caller->complete()` sends the acknowledgement before it returns instead of on a separate thread; a failure is still printed, not returned
 
 ## [1.4.3] - 2026-10-08
 

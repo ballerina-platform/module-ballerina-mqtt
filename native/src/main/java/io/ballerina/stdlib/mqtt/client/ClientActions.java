@@ -133,7 +133,7 @@ public final class ClientActions {
                 (TokenReturningMqttClient) clientObject.getNativeData(MqttConstants.MQTT_CLIENT);
         MqttMessage mqttMessage = generateMqttMessage(message);
         MqttEventObserver observer = MqttEventObserver.of(clientObject);
-        ObserverContext observerContext = MqttTracingUtil.startCall(env, observer, topic.getValue());
+        ObserverContext observerContext = MqttTracingUtil.startPublishCall(env, observer, topic.getValue());
         MqttTracingUtil.tracePublish(observerContext, mqttMessage);
         return env.yieldAndRun(() -> {
             try {

@@ -33,6 +33,7 @@ const OBS_FAILED_TOPIC = "mqtt/observability/failed";
 const OBS_SPAN_RECEIVE_TOPIC = "mqtt/observability/span-receive";
 const OBS_RESPOND_TOPIC = "mqtt/observability/respond";
 const OBS_RESPONSE_TOPIC = "mqtt/observability/response";
+const OBS_TAKEOVER_TOPIC = "mqtt/observability/takeover";
 // The attach point of the service below: a service declared with a string attach point is traced under that name
 const OBS_SERVICE_NAME = "mqtt-observability-auto";
 
@@ -44,6 +45,15 @@ const EVENT_LINKS = "event_links_active";
 final string[] & readonly EVENT_TOTAL_TAGS = ["module", "protocol", "type", "server.address", "server.port",
     "destination.template", "destination.kind", "consumer.group", "destination.partition", "event.stage",
     "event.outcome", "event.outcome_reason", "handler.name", "event.type", "event.backfill"];
+final readonly & map<string[]> EXPECTED_TAGS = {
+    [EVENT_TOTAL]: EVENT_TOTAL_TAGS,
+    [EVENT_BYTES]: ["module", "protocol", "type", "server.address", "server.port", "destination.template",
+        "destination.kind", "direction"],
+    [EVENT_INPROGRESS]: ["module", "protocol", "type", "server.address", "server.port", "destination.template",
+        "destination.kind", "consumer.group", "destination.partition", "inprogress.kind"],
+    [EVENT_LINKS]: ["module", "protocol", "type", "server.address", "server.port", "link.kind",
+        "destination.template"]
+};
 final string[] & readonly EVENT_SCOPED_TAGS = ["event.id", "event.position", "event.size", "event.created",
     "event.key", "event.correlation_id", "destination.name"];
 
@@ -80,7 +90,7 @@ service "mqtt-observability-auto" on obsAutoListener {
 listener Listener obsManualListener = new (NO_AUTH_ENDPOINT, uuid:createType1AsString(),
     {topic: OBS_MANUAL_TOPIC, qos: 1}, manualAcks = true);
 
-service on obsManualListener {
+service "mqtt-observability-manual" on obsManualListener {
     remote function onMessage(Message message, Caller caller) returns error? {
         string payload = check string:fromBytes(message.payload);
         lock {
@@ -132,12 +142,12 @@ function testEventMetricsCarryExactlyTheirTags() {
         foreach string tag in EVENT_SCOPED_TAGS {
             test:assertFalse(metric.tags.hasKey(tag), string `${metric.name} carries the event-scoped tag ${tag}`);
         }
+        string[] expectedTags = [...EXPECTED_TAGS.get(metric.name)];
+        string[] actualTags = metric.tags.keys();
+        test:assertEquals(actualTags.sort(), expectedTags.sort(), string `the tags of a ${metric.name} series`);
+        test:assertEquals(metric.tags["protocol"], "mqtt");
+        test:assertEquals(metric.tags["server.address"], "localhost");
         if metric.name == EVENT_TOTAL {
-            string[] expectedTags = [...EVENT_TOTAL_TAGS];
-            string[] actualTags = metric.tags.keys();
-            test:assertEquals(actualTags.sort(), expectedTags.sort());
-            test:assertEquals(metric.tags["protocol"], "mqtt");
-            test:assertEquals(metric.tags["server.address"], "localhost");
             test:assertEquals(metric.tags["event.type"], "message");
         } else if metric.name == EVENT_LINKS {
             test:assertEquals(metric.tags["destination.template"], "none");
@@ -398,9 +408,17 @@ function testFailedRespondIsCounted() returns error? {
 }
 
 @test:Config {groups: ["observability"]}
-function testSessionTakeoverTakesTheLinkDown() returns error? {
+function testSessionTakeoverReleasesWhatWasInFlight() returns error? {
+    map<string> listenerLink = {"type": "listener", "link.kind": "connection"};
+    map<string> takeoverTags = {"type": "listener", "destination.template": OBS_TAKEOVER_TOPIC};
+    float linksBefore = gaugeValue(EVENT_LINKS, listenerLink);
+    int releasedBefore = counterValue(EVENT_TOTAL, takeoverTags, {"event.stage": "settled",
+        "event.outcome": "released"});
+
+    // A manual-ack listener that never acknowledges, so the message it receives stays in flight
     string listenerId = "obs-takeover-listener-" + uuid:createType1AsString();
-    Listener 'listener = check new (NO_AUTH_ENDPOINT, listenerId, {topic: "mqtt/observability/takeover", qos: 1});
+    Listener 'listener = check new (NO_AUTH_ENDPOINT, listenerId, {topic: OBS_TAKEOVER_TOPIC, qos: 1},
+        manualAcks = true);
     Service takeoverService = service object {
         remote function onMessage(Message message) returns error? {
             _ = check string:fromBytes(message.payload);
@@ -408,12 +426,21 @@ function testSessionTakeoverTakesTheLinkDown() returns error? {
     };
     check 'listener.attach(takeoverService);
     check 'listener.'start();
-    float listenerLinks = gaugeValue(EVENT_LINKS, {"type": "listener", "link.kind": "connection"});
+    test:assertEquals(gaugeValue(EVENT_LINKS, listenerLink), linksBefore + 1.0);
+    Client sender = check new (NO_AUTH_ENDPOINT, uuid:createType1AsString());
+    _ = check sender->publish(OBS_TAKEOVER_TOPIC, {payload: "held".toBytes(), qos: 1});
+    check waitUntil(() => gaugeValue(EVENT_INPROGRESS, takeoverTags, {"inprogress.kind": "inflight"}) == 1.0,
+        "the unacknowledged message is not in flight");
 
-    // A second connection with the same client id takes the session over: the broker disconnects the listener
+    // A second connection with the same client id takes the session over: the broker disconnects the listener, so
+    // its link goes down and the message it can no longer acknowledge is released
     Client takeover = check new (NO_AUTH_ENDPOINT, listenerId);
-    check waitUntil(() => gaugeValue(EVENT_LINKS, {"type": "listener", "link.kind": "connection"})
-        == listenerLinks - 1.0, "the listener's link did not go down when its session was taken over");
+    check waitUntil(() => gaugeValue(EVENT_LINKS, listenerLink) == linksBefore,
+        "the listener's link did not go down when its session was taken over");
+    check waitUntil(() => gaugeValue(EVENT_INPROGRESS, takeoverTags, {"inprogress.kind": "inflight"}) == 0.0,
+        "the message handed out on the lost connection is still in flight");
+    test:assertEquals(counterValue(EVENT_TOTAL, takeoverTags, {"event.stage": "settled",
+        "event.outcome": "released"}) - releasedBefore, 1);
 
     // The same for a client
     string clientId = "obs-takeover-client-" + uuid:createType1AsString();
@@ -428,9 +455,47 @@ function testSessionTakeoverTakesTheLinkDown() returns error? {
     check second->disconnect();
     check second->close();
     check first->close();
-    // The listener lost its session, so its stop may fail; it only has to release its resources
+    check sender->disconnect();
+    check sender->close();
+    // The listener lost its session, so its stop may fail; either way nothing of it stays counted
     Error? stopped = 'listener.immediateStop();
-    test:assertTrue(stopped is () || stopped.message().length() > 0);
+    string stopOutcome = stopped is () ? "succeeded" : "failed";
+    test:assertEquals(gaugeValue(EVENT_LINKS, listenerLink), linksBefore,
+        string `the listener's link is counted after its stop ${stopOutcome}`);
+    test:assertEquals(gaugeValue(EVENT_INPROGRESS, takeoverTags, {"inprogress.kind": "inflight"}), 0.0,
+        string `a message is in flight after the listener's stop ${stopOutcome}`);
+}
+
+// The mock tracer keeps spans by service: the manual-ack service is declared with this attach point
+const OBS_MANUAL_SERVICE_NAME = "mqtt-observability-manual";
+
+@test:Config {groups: ["observability-spans"]}
+function testCallerCompleteSpanAndItsAcknowledgement() returns error? {
+    Client 'client = check new (NO_AUTH_ENDPOINT, uuid:createType1AsString());
+    _ = check 'client->publish(OBS_MANUAL_TOPIC, {payload: "span-ack".toBytes(), qos: 1});
+    check waitUntil(() => acknowledgementSpans().length() >= 1, "the acknowledgement span did not finish");
+    check 'client->disconnect();
+    check 'client->close();
+
+    mockextension:Span[] completeSpans = mockextension:getFinishedSpans(OBS_MANUAL_SERVICE_NAME).filter(span =>
+        span.operationName == "ballerina/mqtt/Caller:complete");
+    test:assertTrue(completeSpans.length() >= 1, "no span for Caller->complete()");
+    mockextension:Span complete = completeSpans[completeSpans.length() - 1];
+    test:assertEquals(complete.tags["event.stage"], "settled");
+    test:assertEquals(complete.tags["module"], "mqtt");
+    test:assertEquals(complete.tags["destination.template"], OBS_MANUAL_TOPIC);
+
+    // The acknowledgement is sent after complete() returns: its outcome is on a child span
+    mockextension:Span[] acknowledgements = acknowledgementSpans().filter(span => completeSpans.some(parent =>
+        parent.spanId == span.parentId));
+    test:assertTrue(acknowledgements.length() >= 1, "the acknowledgement span is not a child of a complete span");
+    test:assertEquals(acknowledgements[0].tags["event.stage"], "settled");
+    test:assertEquals(acknowledgements[0].tags["event.outcome"], "accepted");
+}
+
+isolated function acknowledgementSpans() returns mockextension:Span[] {
+    return mockextension:getFinishedSpans(OBS_MANUAL_SERVICE_NAME).filter(span =>
+        span.operationName == "ballerina/mqtt/Caller:acknowledge");
 }
 
 isolated function keptCallerCount() returns int {
